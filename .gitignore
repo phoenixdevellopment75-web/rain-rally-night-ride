@@ -1,0 +1,9 @@
+node_modules
+dist
+.DS_Store
+*.log
+.vite
+public/models/car.glb
+public/models/car-meta.json
+public/models/tree.glb
+public/models/grass.glb

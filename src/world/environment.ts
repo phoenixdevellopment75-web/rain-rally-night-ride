@@ -1,0 +1,2111 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { SPRINT_DISTANCE_M, type WeatherMode } from '../types';
+import type { LampSweepSample } from '../vehicle/cockpit';
+import {
+  createAsphaltPbr,
+  createBarkPbr,
+  createForestFloorPbr,
+  createGrassClumpTexture,
+  createLeafClusterTexture,
+  createSpruceBoughTexture,
+} from './textures';
+import {
+  ROAD_HALF_WIDTH,
+  SHOULDER_WIDTH,
+  TERRAIN_FAR_W,
+  TERRAIN_MID_W,
+  getTerrainHeightOffset,
+  type LampPostSpec,
+  type RoadsideObstacle,
+  type TrackGenerator,
+} from './track';
+
+export const DEFAULT_ROAD_REFLECTION_SCALE = 0.42;
+
+interface WorldChunk {
+  index: number;
+  s0: number;
+  s1: number;
+  group: THREE.Group;
+  center: THREE.Vector3;
+  radius: number;
+  lamps: LampPostSpec[];
+  obstacles: RoadsideObstacle[];
+}
+
+const CHUNK_LEN = 48;
+const MAX_SHADER_LAMPS = 6;
+
+export class RainForestEnvironment {
+  private scene: THREE.Scene;
+  private chunks = new Map<number, WorldChunk>();
+  private maxLights = 6;
+  private treeDensity = 0.9;
+  private reflectionScale = DEFAULT_ROAD_REFLECTION_SCALE;
+  private shadowsEnabled = true;
+  private weather: WeatherMode = 'rain';
+
+  private reflectionRT: THREE.WebGLRenderTarget;
+  private reflectionCamera = new THREE.PerspectiveCamera();
+  private textureMatrix = new THREE.Matrix4();
+
+  // Shared shader uniforms for road/terrain area lights, wetness, snow dusting & passing shadows!
+  private worldUniforms = {
+    uReflectionMap: { value: null as THREE.Texture | null },
+    uTextureMatrix: { value: new THREE.Matrix4() },
+    uReflectionStrength: { value: 0.28 },
+    uRippleTime: { value: 0 },
+    uSnowAmount: { value: 0 },
+    uLampCount: { value: 0 },
+    uLampPos: { value: Array.from({ length: MAX_SHADER_LAMPS }, () => new THREE.Vector3(0, -100, 0)) },
+    uLampCol: { value: Array.from({ length: MAX_SHADER_LAMPS }, () => new THREE.Color(0xffab48)) },
+    uCarPosW: { value: new THREE.Vector3() },
+    uCarFwdW: { value: new THREE.Vector3(0, 0, -1) },
+    uShadowSweepPhase: { value: 0 },
+  };
+
+  private moonLight!: THREE.DirectionalLight;
+  private hemiLight!: THREE.HemisphereLight;
+  private lampShadowLight!: THREE.DirectionalLight;
+  private shadowMode: 'ao' | 'dynamic' = 'dynamic';
+  private renderDistance = 320;
+  private maxRainCount = 3800;
+  private activeRainCount = 2200;
+  private roadMat!: THREE.MeshPhysicalMaterial;
+  private shoulderMat!: THREE.MeshStandardMaterial;
+  private barkMat!: THREE.MeshStandardMaterial;
+  private birchBarkMat!: THREE.MeshStandardMaterial;
+  private spruceMat!: THREE.MeshStandardMaterial;
+  private spruceCoreMat!: THREE.MeshStandardMaterial;
+  private leafMat!: THREE.MeshStandardMaterial;
+  private grassMat!: THREE.MeshStandardMaterial;
+  private rockMat!: THREE.MeshStandardMaterial;
+  private poleMat!: THREE.MeshStandardMaterial;
+  private guardrailWoodMat!: THREE.MeshStandardMaterial;
+  private guardrailPostMat!: THREE.MeshStandardMaterial;
+  private chevronMat!: THREE.MeshStandardMaterial;
+  private markerPostMat!: THREE.MeshStandardMaterial;
+  private markerReflectorMat!: THREE.MeshBasicMaterial;
+  private warmBulbMat!: THREE.MeshBasicMaterial;
+  private coolBulbMat!: THREE.MeshBasicMaterial;
+  private warmConeMat!: THREE.ShaderMaterial;
+  private coolConeMat!: THREE.ShaderMaterial;
+  private wireMat!: THREE.LineBasicMaterial;
+
+  // Multi-layered lush procedural geometries
+  private spruceTrunkGeo!: THREE.BufferGeometry;
+  private spruceFoliageGeo!: THREE.BufferGeometry;
+  private spruceCoreGeo!: THREE.BufferGeometry;
+  private alderTrunkGeo!: THREE.BufferGeometry;
+  private alderFoliageGeo!: THREE.BufferGeometry;
+  private shrubGeo!: THREE.BufferGeometry;
+  private grassClumpGeo!: THREE.BufferGeometry;
+  private rockGeo!: THREE.BufferGeometry;
+  private poleGeo!: THREE.BufferGeometry;
+  private poleHeight = 7.8;
+  private poleArmTip = new THREE.Vector3(-1.95, 7.62, 0);
+  private coneGeo!: THREE.ConeGeometry;
+  private lampLensGeo!: THREE.BoxGeometry;
+  private postGeo!: THREE.BoxGeometry;
+  private reflectorGeo!: THREE.PlaneGeometry;
+  private chevronGeo!: THREE.PlaneGeometry;
+
+  private pooledLights: THREE.PointLight[] = [];
+  private activeLamps: LampPostSpec[] = [];
+
+  // Zero-GC tire skid/snow track decal ring buffer
+  private readonly maxSkids = 420;
+  private skidIM!: THREE.InstancedMesh;
+  private skidHead = 0;
+  private skidCooldown = 0;
+  private readonly tmpSkidDummy = new THREE.Object3D();
+
+  // Zero-GC gravel / off-road soil / puddle spray debris particle pool (260 instances, 1 draw call!)
+  private readonly maxDebris = 260;
+  private debrisIM!: THREE.InstancedMesh;
+  private debrisPos!: Float32Array;
+  private debrisVel!: Float32Array;
+  private debrisLife!: Float32Array;
+  private debrisScale!: Float32Array;
+  private debrisHead = 0;
+  private debrisEmitAcc = 0;
+  private readonly tmpDummy = new THREE.Object3D();
+  private readonly tmpColor = new THREE.Color();
+  private readonly tmpLookDir = new THREE.Vector3();
+  private readonly tmpTarget = new THREE.Vector3();
+  private readonly tmpCamFwd = new THREE.Vector3();
+  private readonly tmpToChunk = new THREE.Vector3();
+  private readonly tmpSphere = new THREE.Sphere();
+  private readonly tmpFrustum = new THREE.Frustum();
+  private readonly tmpProjScreen = new THREE.Matrix4();
+  private readonly hiddenRoadBuf: THREE.Object3D[] = [];
+  private readonly sortedLampsBuf: LampPostSpec[] = [];
+
+  private rainMesh!: THREE.Mesh;
+  private snowMesh!: THREE.Mesh;
+  private mistMesh!: THREE.Mesh;
+  private rainFallTime = 0;
+  private precipUniforms = {
+    uTime: { value: 0 },
+    uRainFall: { value: 0 },
+    uRainAdvect: { value: new THREE.Vector3() },
+    uCarPos: { value: new THREE.Vector3() },
+    uCarFwd: { value: new THREE.Vector3(0, 0, -1) },
+    uCarVel: { value: new THREE.Vector3() },
+    uWarmPos: { value: new THREE.Vector3(4, 7.6, -18) },
+    uCoolPos: { value: new THREE.Vector3(4, 7.6, -54) },
+  };
+  private skyMesh!: THREE.Mesh;
+  private skyUniforms = {
+    uHorizonCol: { value: new THREE.Color(0x05080d) },
+    uZenithCol: { value: new THREE.Color(0x020409) },
+    uStarStrength: { value: 0.0 },
+    uMoonStrength: { value: 0.25 },
+    uTime: { value: 0 },
+  };
+
+  private readonly tmpSweepWarmLocal = new THREE.Vector3();
+  private readonly tmpSweepCoolLocal = new THREE.Vector3();
+  private readonly sweepSampleOut: LampSweepSample = {
+    warmLocal: this.tmpSweepWarmLocal,
+    warmWeight: 0,
+    coolLocal: this.tmpSweepCoolLocal,
+    coolWeight: 0,
+  };
+
+  constructor(
+    scene: THREE.Scene,
+    maxLights: number,
+    rainCount: number,
+    treeDensity: number,
+    reflectionScale = DEFAULT_ROAD_REFLECTION_SCALE,
+    shadowMapSize = 2048,
+    shadowsEnabled = true
+  ) {
+    this.scene = scene;
+    this.maxLights = maxLights;
+    this.treeDensity = treeDensity;
+    this.reflectionScale = reflectionScale;
+    this.shadowsEnabled = shadowsEnabled;
+
+    const rw = Math.max(128, Math.round(window.innerWidth * this.reflectionScale));
+    const rh = Math.max(128, Math.round(window.innerHeight * this.reflectionScale));
+    this.reflectionRT = new THREE.WebGLRenderTarget(rw, rh, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      type: THREE.HalfFloatType,
+    });
+    this.worldUniforms.uReflectionMap.value = this.reflectionRT.texture;
+
+    this.initMaterialsAndGeometries();
+    this.initLightingAndSky(shadowMapSize);
+    this.initRainSystem(Math.max(3800, rainCount));
+    this.activeRainCount = Math.min(this.maxRainCount, rainCount);
+    this.rainMesh.geometry.setDrawRange(0, this.activeRainCount * 6);
+    this.initSnowSystem(Math.round(rainCount * 0.9));
+    this.initMistSystem(Math.round(rainCount * 0.28));
+    this.initSkidPool();
+    this.initDebrisParticlePool();
+    this.setWeather('rain');
+  }
+
+  private mergeBufferGeometries(list: THREE.BufferGeometry[]): THREE.BufferGeometry {
+    let totalVerts = 0;
+    let totalIdx = 0;
+    for (const g of list) {
+      totalVerts += g.attributes.position.count;
+      totalIdx += g.index ? g.index.count : g.attributes.position.count;
+    }
+    const pos = new Float32Array(totalVerts * 3);
+    const norm = new Float32Array(totalVerts * 3);
+    const uv = new Float32Array(totalVerts * 2);
+    const idx = new Uint32Array(totalIdx);
+    let vOff = 0;
+    let iOff = 0;
+    for (const g of list) {
+      const p = g.attributes.position;
+      const n = g.attributes.normal;
+      const u = g.attributes.uv;
+      for (let i = 0; i < p.count; i++) {
+        pos[(vOff + i) * 3] = p.getX(i);
+        pos[(vOff + i) * 3 + 1] = p.getY(i);
+        pos[(vOff + i) * 3 + 2] = p.getZ(i);
+        norm[(vOff + i) * 3] = n ? n.getX(i) : 0;
+        norm[(vOff + i) * 3 + 1] = n ? n.getY(i) : 1;
+        norm[(vOff + i) * 3 + 2] = n ? n.getZ(i) : 0;
+        uv[(vOff + i) * 2] = u ? u.getX(i) : 0;
+        uv[(vOff + i) * 2 + 1] = u ? u.getY(i) : 0;
+      }
+      if (g.index) {
+        const gi = g.index;
+        for (let i = 0; i < gi.count; i++) idx[iOff + i] = gi.getX(i) + vOff;
+        iOff += gi.count;
+      } else {
+        for (let i = 0; i < p.count; i++) idx[iOff + i] = vOff + i;
+        iOff += p.count;
+      }
+      vOff += p.count;
+      g.dispose();
+    }
+    const merged = new THREE.BufferGeometry();
+    merged.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    merged.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+    merged.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    merged.setIndex(new THREE.BufferAttribute(idx, 1));
+    return merged;
+  }
+
+  /**
+   * Realistic lush Norway Spruce conifer:
+   * - Flared buttress root trunk with subtle organic curve
+   * - Dark inner needle volume core cone (prevents bald sky gaps through tree center!)
+   * - 9 overlapping drooping whorls of cambered 3D V-ribbed bough fans (catches real 3D moonlight!)
+   */
+  /**
+   * Soften foliage vertex normals strongly upward so bushes & pine needles don't catch plastic specular glare!
+   */
+  private softenFoliageNormalsUpward(geo: THREE.BufferGeometry, upBias = 0.84): void {
+    const nAttr = geo.attributes.normal as THREE.BufferAttribute | undefined;
+    if (!nAttr) return;
+    for (let i = 0; i < nAttr.count; i++) {
+      const nx = nAttr.getX(i) * (1 - upBias);
+      const ny = nAttr.getY(i) * (1 - upBias) + upBias;
+      const nz = nAttr.getZ(i) * (1 - upBias);
+      const inv = 1 / Math.max(0.001, Math.hypot(nx, ny, nz));
+      nAttr.setXYZ(i, nx * inv, ny * inv, nz * inv);
+    }
+    nAttr.needsUpdate = true;
+  }
+
+  private buildSpruceGeometries(): void {
+    // High-detail fluted, buttress-rooted organic conifer trunk (NO plain cylinder!)
+    const trunk = new THREE.CylinderGeometry(0.05, 0.21, 13.4, 12, 7);
+    trunk.translate(0, 6.7, 0);
+    const tp = trunk.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < tp.count; i++) {
+      const x = tp.getX(i);
+      const y = tp.getY(i);
+      const z = tp.getZ(i);
+      const t = y / 13.4;
+      const ang = Math.atan2(z, x);
+      const rootZone = Math.max(0, 1.0 - y / 1.55);
+      // 5 distinct flared buttress roots gripping the soil + gnarled bark rib wobble
+      const rootFlute = 1.0 + rootZone * rootZone * (0.48 + 0.34 * Math.max(0, Math.sin(ang * 5.0 + 0.4)));
+      const barkRib = 1.0 + Math.sin(ang * 7.0 + y * 1.4) * 0.045;
+      const knot = Math.sin(y * 3.1 + ang * 2.0) * 0.015;
+      tp.setX(i, x * rootFlute * barkRib + Math.sin(t * 2.6) * 0.14 + knot);
+      tp.setZ(i, z * rootFlute * barkRib + Math.cos(t * 2.1) * 0.10 - knot);
+    }
+    trunk.computeVertexNormals();
+    this.spruceTrunkGeo = trunk;
+
+    // Dense tapered inner silhouette core tucked inside outer whorls
+    const cores: THREE.BufferGeometry[] = [];
+    for (const [cy, cr, ch] of [[2.8, 1.12, 3.8], [5.9, 0.90, 3.8], [8.9, 0.60, 3.5], [11.4, 0.30, 2.7]]) {
+      const c = new THREE.ConeGeometry(cr, ch, 7, 1, false);
+      c.translate(0, cy, 0);
+      cores.push(c);
+    }
+    this.spruceCoreGeo = this.mergeBufferGeometries(cores);
+
+    const boughs: THREE.BufferGeometry[] = [];
+    const tiers = [
+      { y: 0.95, r: 2.25, count: 6, droop: 0.58, scale: 0.96 },
+      { y: 2.05, r: 2.15, count: 6, droop: 0.60, scale: 0.94 },
+      { y: 3.25, r: 1.98, count: 6, droop: 0.62, scale: 0.90 },
+      { y: 4.50, r: 1.80, count: 6, droop: 0.64, scale: 0.84 },
+      { y: 5.80, r: 1.60, count: 5, droop: 0.66, scale: 0.78 },
+      { y: 7.10, r: 1.38, count: 5, droop: 0.68, scale: 0.72 },
+      { y: 8.40, r: 1.14, count: 5, droop: 0.71, scale: 0.64 },
+      { y: 9.75, r: 0.90, count: 4, droop: 0.74, scale: 0.54 },
+      { y: 11.0, r: 0.64, count: 4, droop: 0.76, scale: 0.44 },
+      { y: 12.2, r: 0.38, count: 3, droop: 0.80, scale: 0.32 },
+    ];
+    for (let ti = 0; ti < tiers.length; ti++) {
+      const tr = tiers[ti];
+      for (let k = 0; k < tr.count; k++) {
+        const jitter = Math.sin(ti * 7.3 + k * 4.1) * 0.14;
+        const ang = (k / tr.count) * Math.PI * 2 + ti * 0.58 + jitter;
+        const card = new THREE.PlaneGeometry(tr.r * 1.48, tr.r * 1.58, 2, 2);
+        const p = card.attributes.position as THREE.BufferAttribute;
+        for (let vi = 0; vi < p.count; vi++) {
+          const vx = p.getX(vi);
+          const vy = p.getY(vi);
+          const normT = (vy + tr.r * 0.79) / (tr.r * 1.58);
+          const normX = Math.abs(vx) / (tr.r * 0.74);
+          // Arch downward along length + subtle V dihedral camber across width for true 3D shading!
+          p.setZ(vi, -normT * normT * 0.46 * tr.scale - normX * 0.24 * tr.scale);
+        }
+        card.translate(0, tr.r * 0.60, 0);
+        card.rotateX(-Math.PI * 0.5 + tr.droop + (k % 2 === 0 ? 0.05 : -0.04));
+        card.rotateY(ang);
+        card.translate(Math.sin(ang) * 0.12, tr.y + (k % 3 - 1) * 0.12, Math.cos(ang) * 0.12);
+        card.computeVertexNormals();
+        boughs.push(card);
+      }
+    }
+    this.spruceFoliageGeo = this.mergeBufferGeometries(boughs);
+    this.softenFoliageNormalsUpward(this.spruceFoliageGeo, 0.85);
+  }
+
+  /**
+   * Boreal Alder / Silver Birch tree with gnarled multi-forked trunk and domed 3D leaf clusters.
+   */
+  private buildAlderGeometries(): void {
+    const limbs: THREE.BufferGeometry[] = [];
+    // Gnarled fluted root-flared hardwood stem
+    const stem = new THREE.CylinderGeometry(0.09, 0.23, 8.2, 10, 6);
+    stem.translate(0, 4.1, 0);
+    const sp = stem.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < sp.count; i++) {
+      const x = sp.getX(i);
+      const y = sp.getY(i);
+      const z = sp.getZ(i);
+      const ang = Math.atan2(z, x);
+      const rootZone = Math.max(0, 1.0 - y / 1.35);
+      const flare = 1.0 + rootZone * rootZone * (0.42 + 0.28 * Math.max(0, Math.sin(ang * 4.0 + 1.1)));
+      sp.setX(i, x * flare + Math.sin(y * 0.50) * 0.18);
+      sp.setZ(i, z * flare + Math.cos(y * 0.38) * 0.12);
+    }
+    stem.computeVertexNormals();
+    limbs.push(stem);
+    for (let b = 0; b < 4; b++) {
+      const ang = (b / 4) * Math.PI * 2 + 0.4;
+      const br = new THREE.CylinderGeometry(0.04, 0.10, 3.8, 5);
+      br.translate(0, 1.9, 0);
+      br.rotateZ(0.46 + (b % 2) * 0.12);
+      br.rotateY(ang);
+      br.translate(0, 4.2 + b * 0.42, 0);
+      limbs.push(br);
+    }
+    this.alderTrunkGeo = this.mergeBufferGeometries(limbs);
+
+    const clusters: THREE.BufferGeometry[] = [];
+    const pts = [
+      [0, 8.9, 0, 4.0],
+      [-1.9, 7.5, 0.9, 3.4],
+      [2.0, 7.2, -0.8, 3.5],
+      [0.4, 7.6, 1.9, 3.3],
+      [-0.7, 7.7, -1.8, 3.2],
+      [-1.3, 6.2, -1.1, 2.8],
+      [1.4, 6.3, 1.3, 2.9],
+      [0.2, 9.6, -0.6, 2.7],
+    ];
+    for (let i = 0; i < pts.length; i++) {
+      const [px, py, pz, s] = pts[i];
+      for (let c = 0; c < 2; c++) {
+        const card = new THREE.PlaneGeometry(s, s, 2, 2);
+        const cp = card.attributes.position as THREE.BufferAttribute;
+        for (let vi = 0; vi < cp.count; vi++) {
+          const r2 = (cp.getX(vi) ** 2 + cp.getY(vi) ** 2) / (s * s * 0.5);
+          cp.setZ(vi, -r2 * 0.42);
+        }
+        card.rotateY(i * 0.95 + c * (Math.PI * 0.5));
+        card.rotateX(c === 0 ? 0.25 : -0.22);
+        card.translate(px, py, pz);
+        card.computeVertexNormals();
+        clusters.push(card);
+      }
+    }
+    this.alderFoliageGeo = this.mergeBufferGeometries(clusters);
+    this.softenFoliageNormalsUpward(this.alderFoliageGeo, 0.86);
+
+    // Dense roadside shrub/underbrush masking eye-level trunk gaps & forest boundary
+    const shrubs: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < 4; i++) {
+      const card = new THREE.PlaneGeometry(2.1, 1.4, 1, 1);
+      card.translate(0, 0.55, 0);
+      card.rotateY((i / 4) * Math.PI + 0.2);
+      card.rotateX(i % 2 === 0 ? 0.22 : -0.18);
+      shrubs.push(card);
+    }
+    this.shrubGeo = this.mergeBufferGeometries(shrubs);
+    this.softenFoliageNormalsUpward(this.shrubGeo, 0.90);
+  }
+
+  private buildGrassClumpGeo(): void {
+    const planes: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < 3; i++) {
+      const p = new THREE.PlaneGeometry(0.95, 0.66, 1, 1);
+      p.translate(0, 0.30, 0);
+      p.rotateY((i / 3) * Math.PI);
+      p.rotateX(0.10 * (i % 2 === 0 ? 1 : -1));
+      planes.push(p);
+    }
+    this.grassClumpGeo = this.mergeBufferGeometries(planes);
+    this.softenFoliageNormalsUpward(this.grassClumpGeo, 0.92);
+  }
+
+  private initSkidPool(): void {
+    const geo = new THREE.PlaneGeometry(0.24, 0.92);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x050608,
+      transparent: true,
+      opacity: 0.44,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    this.skidIM = new THREE.InstancedMesh(geo, mat, this.maxSkids);
+    this.skidIM.frustumCulled = false;
+    this.tmpSkidDummy.position.set(0, -100, 0);
+    this.tmpSkidDummy.scale.setScalar(0);
+    this.tmpSkidDummy.updateMatrix();
+    for (let i = 0; i < this.maxSkids; i++) this.skidIM.setMatrixAt(i, this.tmpSkidDummy.matrix);
+    this.skidIM.instanceMatrix.needsUpdate = true;
+    this.scene.add(this.skidIM);
+  }
+
+  /**
+   * High-efficiency single-draw-call InstancedMesh pool for flying tire debris:
+   * - Road tarmac: dark crushed wet-granite gravel grit pebbles
+   * - Shoulder / Off-road: warm brown soil/mud clods & flying grit
+   * - Puddles: bright slate-white rooster-tail water droplets
+   */
+  private initDebrisParticlePool(): void {
+    const geo = new THREE.IcosahedronGeometry(0.032, 0);
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.72,
+      metalness: 0.05,
+    });
+    this.debrisIM = new THREE.InstancedMesh(geo, mat, this.maxDebris);
+    this.debrisIM.frustumCulled = false;
+    this.debrisPos = new Float32Array(this.maxDebris * 3);
+    this.debrisVel = new Float32Array(this.maxDebris * 3);
+    this.debrisLife = new Float32Array(this.maxDebris);
+    this.debrisScale = new Float32Array(this.maxDebris);
+
+    this.tmpDummy.position.set(0, -100, 0);
+    this.tmpDummy.scale.setScalar(0);
+    this.tmpDummy.updateMatrix();
+    for (let i = 0; i < this.maxDebris; i++) {
+      this.debrisIM.setMatrixAt(i, this.tmpDummy.matrix);
+      this.tmpColor.setHex(0x4b4e54);
+      this.debrisIM.setColorAt(i, this.tmpColor);
+    }
+    this.debrisIM.instanceMatrix.needsUpdate = true;
+    if (this.debrisIM.instanceColor) this.debrisIM.instanceColor.needsUpdate = true;
+    this.scene.add(this.debrisIM);
+  }
+
+  /**
+   * Load `poles.glb`, bake `Single_arm` world matrix, CENTER vertical shaft base exactly at (0,0,0),
+   * scale to 7.8m, and measure exact luminaire fixture arm tip!
+   */
+  public async loadAssets(): Promise<void> {
+    const loader = new GLTFLoader();
+    try {
+      const poleGltf = await loader.loadAsync('./models/poles.glb');
+      poleGltf.scene.updateMatrixWorld(true);
+      const single = poleGltf.scene.getObjectByName('Single_arm') as THREE.Mesh | undefined;
+      const srcMesh = single ?? (poleGltf.scene.children[0] as THREE.Mesh | undefined);
+      if (srcMesh && srcMesh.geometry) {
+        const srcPos = srcMesh.geometry.attributes.position as THREE.BufferAttribute;
+        const g = new THREE.BufferGeometry();
+        // Dequantize KHR_mesh_quantization Int16 normalized POSITION into plain Float32Array
+        // BEFORE applyMatrix4/translate/scale (otherwise Three.js clamps verts into [-1, +1]!).
+        const fPos = new Float32Array(srcPos.count * 3);
+        for (let i = 0; i < srcPos.count; i++) {
+          fPos[i * 3] = srcPos.getX(i);
+          fPos[i * 3 + 1] = srcPos.getY(i);
+          fPos[i * 3 + 2] = srcPos.getZ(i);
+        }
+        g.setAttribute('position', new THREE.BufferAttribute(fPos, 3));
+        const srcIdx = srcMesh.geometry.getIndex();
+        if (srcIdx) {
+          const idxArr = srcIdx.count > 65535 ? new Uint32Array(srcIdx.count) : new Uint16Array(srcIdx.count);
+          for (let i = 0; i < srcIdx.count; i++) idxArr[i] = srcIdx.getX(i);
+          g.setIndex(new THREE.BufferAttribute(idxArr, 1));
+        }
+        g.applyMatrix4(srcMesh.matrixWorld);
+        g.computeBoundingBox();
+        const bb = g.boundingBox!;
+        const minY = bb.min.y;
+        const pos = g.attributes.position as THREE.BufferAttribute;
+
+        // Compute true shaft base center from vertices near bottom 0.5m
+        let bxSum = 0, bzSum = 0, bCnt = 0;
+        for (let i = 0; i < pos.count; i++) {
+          const vy = pos.getY(i);
+          if (vy < minY + 0.5) {
+            bxSum += pos.getX(i);
+            bzSum += pos.getZ(i);
+            bCnt++;
+          }
+        }
+        const cx = bCnt > 0 ? bxSum / bCnt : 0;
+        const cz = bCnt > 0 ? bzSum / bCnt : 0;
+
+        const targetH = 6.8;
+        const sc = targetH / Math.max(0.1, bb.max.y - minY);
+        g.translate(-cx, -minY, -cz);
+        g.scale(sc, sc, sc);
+        g.computeVertexNormals();
+
+        // Measure exact arm luminaire tip (farthest upper vertex in -X / +X)
+        const nPos = g.attributes.position as THREE.BufferAttribute;
+        let tipX = 0, tipYSum = 0, tipCnt = 0;
+        let maxAbsX = 0;
+        for (let i = 0; i < nPos.count; i++) {
+          const vy = nPos.getY(i);
+          if (vy > targetH * 0.85) {
+            const vx = nPos.getX(i);
+            if (Math.abs(vx) > maxAbsX) {
+              maxAbsX = Math.abs(vx);
+              tipX = vx;
+            }
+          }
+        }
+        for (let i = 0; i < nPos.count; i++) {
+          const vy = nPos.getY(i);
+          const vx = nPos.getX(i);
+          if (vy > targetH * 0.85 && Math.abs(vx - tipX) < 0.35) {
+            tipYSum += vy;
+            tipCnt++;
+          }
+        }
+        const tipY = tipCnt > 0 ? tipYSum / tipCnt : targetH - 0.15;
+        // Inset slightly inward from outer lip of cobrahead housing so LED lens sits flush inside head!
+        this.poleArmTip.set(tipX * 0.86, tipY - 0.08, 0);
+        this.poleGeo = g;
+        this.poleHeight = targetH;
+      }
+    } catch (e) {
+      console.warn('[+4°] Could not load poles.glb:', e);
+    }
+  }
+
+  /**
+   * Soft wide atmospheric streetlamp down-wash curtain (ZERO circular sphere dots!).
+   */
+  private createSoftFogConeMaterial(hex: number, opacity: number): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      uniforms: THREE.UniformsUtils.merge([
+        THREE.UniformsLib.fog,
+        { uColor: { value: new THREE.Color(hex) }, uOpacity: { value: opacity } },
+      ]),
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+      fog: true,
+      vertexShader: /* glsl */ `
+        #include <fog_pars_vertex>
+        varying vec2 vUv; varying vec3 vNormalW; varying vec3 vViewPos;
+        void main() {
+          vUv = uv;
+          vNormalW = normalize(normalMatrix * normal);
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          vViewPos = -mvPosition.xyz;
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        #include <fog_pars_fragment>
+        uniform vec3 uColor; uniform float uOpacity;
+        varying vec2 vUv; varying vec3 vNormalW; varying vec3 vViewPos;
+        void main() {
+          float rim = pow(abs(dot(normalize(vNormalW), normalize(vViewPos))), 2.1);
+          float vert = smoothstep(0.0, 0.72, vUv.y) * smoothstep(1.0, 0.82, vUv.y);
+          float a = rim * vert * uOpacity;
+          gl_FragColor = vec4(uColor * a, a);
+          #ifdef USE_FOG
+            float fogAtt = 1.0;
+            #ifdef FOG_EXP2
+              fogAtt = exp(-fogDensity * fogDensity * vFogDepth * vFogDepth);
+            #else
+              fogAtt = 1.0 - smoothstep(fogNear, fogFar, vFogDepth);
+            #endif
+            gl_FragColor.rgb *= fogAtt;
+          #endif
+        }
+      `,
+    });
+  }
+
+  private createChevronTexture(): THREE.CanvasTexture {
+    const c = document.createElement('canvas'); c.width = 128; c.height = 128;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#181c22'; ctx.fillRect(0, 0, 128, 128);
+    ctx.strokeStyle = '#ffaa33'; ctx.lineWidth = 22; ctx.lineCap = 'square';
+    ctx.beginPath(); ctx.moveTo(34, 18); ctx.lineTo(94, 64); ctx.lineTo(34, 110); ctx.stroke();
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private attachSnowShader(mat: THREE.MeshStandardMaterial, upBias: number, snowColorHex = 'vec3(0.42, 0.50, 0.62)', baseFrost = 0.0): void {
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSnowAmount = this.worldUniforms.uSnowAmount;
+      shader.vertexShader = `varying vec3 vSnowNormalW;\nvarying float vSnowHeight;\n` + shader.vertexShader.replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>\nvSnowNormalW = normalize(mat3(modelMatrix) * objectNormal);\nvSnowHeight = position.y;`
+      );
+      shader.fragmentShader = `uniform float uSnowAmount;\nvarying vec3 vSnowNormalW;\nvarying float vSnowHeight;\n` + shader.fragmentShader.replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+         // Snow settles strictly on UP-FACING boughs (never abs() — prevents flat glowing lamp bounce on undersides!)
+         float upFace = max(0.0, vSnowNormalW.y);
+         float shadeH = 0.65 + 0.35 * smoothstep(0.0, 10.0, vSnowHeight);
+         float snowCover = max(${baseFrost.toFixed(2)} * shadeH, smoothstep(${upBias.toFixed(2)}, 0.92, upFace)) * uSnowAmount;
+         float underDark = mix(1.0, 0.62 + 0.38 * smoothstep(-0.3, 0.35, vSnowNormalW.y), uSnowAmount);
+         diffuseColor.rgb = mix(diffuseColor.rgb * underDark, ${snowColorHex} * shadeH, clamp(snowCover * 0.72, 0.0, 0.78));`
+      );
+    };
+  }
+
+  private initMaterialsAndGeometries(): void {
+    this.buildSpruceGeometries();
+    this.buildAlderGeometries();
+    this.buildGrassClumpGeo();
+    this.rockGeo = new THREE.DodecahedronGeometry(0.45, 0);
+    this.rockMat = new THREE.MeshStandardMaterial({ color: 0x262a2f, roughness: 0.90, metalness: 0.04 });
+    this.attachSnowShader(this.rockMat, 0.35);
+
+    const asphalt = createAsphaltPbr();
+    this.roadMat = new THREE.MeshPhysicalMaterial({
+      map: asphalt.map,
+      roughnessMap: asphalt.roughnessMap,
+      normalMap: asphalt.normalMap,
+      normalScale: new THREE.Vector2(1.22, 1.22),
+      roughness: 1.0,
+      metalness: 0.0,
+      clearcoat: 0.0,
+      envMapIntensity: 0.22,
+    });
+
+    // Inject matte gravel asphalt + DISTINCT SHARP-EDGED MIRROR PUDDLES (zero blurry plane wobble!)
+    // + even ray-traced-style streetlamp pools + snow dusting + dynamic passing shadow sweep!
+    this.roadMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uReflectionMap = this.worldUniforms.uReflectionMap;
+      shader.uniforms.uTextureMatrix = this.worldUniforms.uTextureMatrix;
+      shader.uniforms.uReflectionStrength = this.worldUniforms.uReflectionStrength;
+      shader.uniforms.uRippleTime = this.worldUniforms.uRippleTime;
+      shader.uniforms.uSnowAmount = this.worldUniforms.uSnowAmount;
+      shader.uniforms.uLampCount = this.worldUniforms.uLampCount;
+      shader.uniforms.uLampPos = this.worldUniforms.uLampPos;
+      shader.uniforms.uLampCol = this.worldUniforms.uLampCol;
+      shader.uniforms.uCarPosW = this.worldUniforms.uCarPosW;
+      shader.uniforms.uCarFwdW = this.worldUniforms.uCarFwdW;
+      shader.uniforms.uShadowSweepPhase = this.worldUniforms.uShadowSweepPhase;
+
+      shader.vertexShader = /* glsl */ `
+        attribute float aPuddle;
+        uniform mat4 uTextureMatrix;
+        varying vec3 vWorldPosP;
+        varying vec3 vNormalWP;
+        varying vec4 vReflCoord;
+        varying float vPuddleAttr;
+      ` + shader.vertexShader;
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <worldpos_vertex>',
+        /* glsl */ `
+        #include <worldpos_vertex>
+        vec4 wp4 = modelMatrix * vec4(transformed, 1.0);
+        vWorldPosP = wp4.xyz;
+        vNormalWP = normalize(mat3(modelMatrix) * objectNormal);
+        vReflCoord = uTextureMatrix * wp4;
+        vPuddleAttr = aPuddle;
+        `
+      );
+      shader.fragmentShader = /* glsl */ `
+        uniform sampler2D uReflectionMap;
+        uniform float uReflectionStrength;
+        uniform float uRippleTime;
+        uniform float uSnowAmount;
+        uniform int uLampCount;
+        uniform vec3 uLampPos[6];
+        uniform vec3 uLampCol[6];
+        uniform vec3 uCarPosW;
+        uniform vec3 uCarFwdW;
+        uniform float uShadowSweepPhase;
+        varying vec3 vWorldPosP;
+        varying vec3 vNormalWP;
+        varying vec4 vReflCoord;
+        varying float vPuddleAttr;
+        float hash21(vec2 p) { p = fract(p * vec2(234.34, 435.345)); p += dot(p, p + 34.23); return fract(p.x * p.y); }
+        float vNoise(vec2 p) {
+          vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
+        }
+        float puddleFbm(vec2 p) { return vNoise(p) * 0.56 + vNoise(p * 2.15 + 11.3) * 0.30 + vNoise(p * 4.4 - 5.7) * 0.14; }
+        // Crisp sharp-edged standing puddle mask — completely flat inside basin, zero blurry sheen outside!
+        float computePuddleMask(vec2 wp, float laneU, float attr, float wetActive) {
+          if (wetActive < 0.05) return 0.0;
+          // Organic scattered rainwater pools in tire ruts & low spots (NOT giant lane-wide painted patches!)
+          float roadStay = smoothstep(0.10, 0.21, min(laneU, 1.0 - laneU));
+          float macro = puddleFbm(wp * vec2(0.24, 0.15));
+          float detail = vNoise(wp * 0.72 + 4.1) * 0.18;
+          float field = macro + detail + attr * 0.14;
+          return smoothstep(0.64, 0.74, field) * roadStay * wetActive;
+        }
+        // Subtle crisp raindrop ripple rings strictly inside puddles
+        float puddleRipple(vec2 wp, float t) {
+          vec2 uv = wp * 1.15;
+          vec2 id = floor(uv);
+          vec2 gv = fract(uv) - 0.5;
+          float n = hash21(id);
+          if (n < 0.68) return 0.0;
+          float ph = fract(t * 0.92 + n * 7.3);
+          vec2 c = (vec2(n, fract(n * 17.3)) - 0.5) * 0.45;
+          float ring = smoothstep(0.036, 0.0, abs(length(gv - c) - ph * 0.36)) * (1.0 - ph);
+          return ring;
+        }
+      ` + shader.fragmentShader;
+
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <color_fragment>',
+        /* glsl */ `
+        #include <color_fragment>
+        float wetActC = clamp(uReflectionStrength * 2.5, 0.0, 1.0);
+        float pMaskC = computePuddleMask(vWorldPosP.xz, vMapUv.x, vPuddleAttr, wetActC);
+        // Dark wet meniscus ring + submerged dark wet asphalt inside standing puddle basins!
+        float pDampRim = smoothstep(0.61, 0.67, puddleFbm(vWorldPosP.xz * vec2(0.24, 0.15)) + vNoise(vWorldPosP.xz * 0.72 + 4.1) * 0.18 + vPuddleAttr * 0.14) * wetActC * smoothstep(0.10, 0.21, min(vMapUv.x, 1.0 - vMapUv.x));
+        diffuseColor.rgb *= mix(1.0, 0.72, pDampRim);
+        diffuseColor.rgb *= mix(1.0, 0.62, pMaskC);
+
+        // Snow dusting accumulated along gravel edges & patches across tarmac
+        if (uSnowAmount > 0.01) {
+          float sEdge = smoothstep(0.24, 0.0, min(vMapUv.x, 1.0 - vMapUv.x));
+          float sPatch = puddleFbm(vWorldPosP.xz * 0.22);
+          float snowMix = clamp((sEdge * 0.82 + smoothstep(0.56, 0.86, sPatch) * 0.38) * uSnowAmount, 0.0, 0.72);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.42, 0.50, 0.62), snowMix);
+        }
+        `
+      );
+
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <roughnessmap_fragment>',
+        /* glsl */ `
+        #include <roughnessmap_fragment>
+        float wetActR = clamp(uReflectionStrength * 2.5, 0.0, 1.0);
+        float pMaskRough = computePuddleMask(vWorldPosP.xz, vMapUv.x, vPuddleAttr, wetActR);
+        // Gravel asphalt stays strictly matte (0.68-0.96); ONLY standing water puddles drop to glossy 0.025!
+        roughnessFactor = mix(roughnessFactor, 0.028, pMaskRough);
+        `
+      );
+
+      // Flatten gravel bump/normal inside puddles so reflections are razor-flat mirror water!
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <normal_fragment_maps>',
+        /* glsl */ `
+        #include <normal_fragment_maps>
+        float wetActN = clamp(uReflectionStrength * 2.5, 0.0, 1.0);
+        float pMaskN = computePuddleMask(vWorldPosP.xz, vMapUv.x, vPuddleAttr, wetActN);
+        if (pMaskN > 0.01) {
+          vec3 flatN = normalize((viewMatrix * vec4(vNormalWP, 0.0)).xyz);
+          normal = normalize(mix(normal, flatN, pMaskN * 0.96));
+        }
+        `
+      );
+
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <emissivemap_fragment>',
+        /* glsl */ `
+        #include <emissivemap_fragment>
+        float wetActE = clamp(uReflectionStrength * 2.5, 0.0, 1.0);
+        float pMaskE = computePuddleMask(vWorldPosP.xz, vMapUv.x, vPuddleAttr, wetActE);
+        float rip = wetActE > 0.4 ? puddleRipple(vWorldPosP.xz, uRippleTime) : 0.0;
+        vec3 nW = normalize(vNormalWP);
+        vec3 viewDirW = normalize(cameraPosition - vWorldPosP);
+        float fresnel = mix(0.18, 1.0, pow(1.0 - max(dot(nW, viewDirW), 0.0), 3.0));
+
+        // 1. Even soft streetlamp pools illuminating the gritty gravel tarmac (no spherical white glare!)
+        vec3 areaLight = vec3(0.0);
+        vec3 puddleSpec = vec3(0.0);
+        for (int i = 0; i < 6; i++) {
+          if (i >= uLampCount) break;
+          vec3 toL = uLampPos[i] - vWorldPosP;
+          float dist2 = dot(toL, toL) + 175.0;
+          float ndl = max(dot(nW, normalize(toL)), 0.0);
+          float atten = (90.0 / dist2) * (0.45 + 0.55 * ndl);
+          float horizSpread = exp(-dot(toL.xz, toL.xz) / 560.0);
+          areaLight += uLampCol[i] * (atten * 0.095 + horizSpread * 0.025) * (diffuseColor.rgb * 1.4 + vec3(0.02));
+
+          // Assetto Corsa RainFX wet-asphalt anisotropic streetlamp shimmer (soft amber/white streaks along wet road!)
+          vec3 hVec = normalize(normalize(toL) + viewDirW);
+          float ndh = max(dot(nW, hVec), 0.0);
+          float wetStreak = wetActE * (0.30 + 0.70 * (1.0 - smoothstep(0.05, 0.55, abs(vMapUv.x - 0.5))));
+          puddleSpec += uLampCol[i] * pow(ndh, 30.0) * (185.0 / (dot(toL, toL) + 95.0)) * wetStreak * 0.34;
+          // Sharp mirror glint strictly inside standing puddles
+          if (pMaskE > 0.02) {
+            puddleSpec += uLampCol[i] * pow(ndh, 240.0) * (220.0 / (dot(toL, toL) + 60.0)) * pMaskE * 1.35;
+          }
+        }
+
+        // 2. Dynamic night passing shadow sweep moving forward across asphalt from overhead poles!
+        vec3 relCar = vWorldPosP - uCarPosW;
+        float aheadDist = dot(relCar.xz, uCarFwdW.xz);
+        float sideDist = length(relCar.xz - uCarFwdW.xz * aheadDist);
+        float sweepMask = smoothstep(-2.0, 1.0, aheadDist) * (1.0 - smoothstep(14.0, 58.0, aheadDist)) * (1.0 - smoothstep(2.8, 8.6, sideDist));
+        float shadowWave = 0.5 + 0.5 * sin(aheadDist * 0.25 - uShadowSweepPhase * 0.165);
+        float shadowDip = mix(1.0, 0.38 + 0.62 * shadowWave, sweepMask * 0.92);
+
+        // 3. Moody dark smoky mirror puddle reflection with subtle normal-masked anamorphic stretch!
+        vec3 reflCol = vec3(0.0);
+        if (pMaskE > 0.02) {
+          vec2 reflUv = vReflCoord.xy / max(0.001, vReflCoord.w);
+          reflUv += vec2(rip * 0.0022 + (normal.x * 0.006), rip * 0.0012);
+          if (reflUv.x >= 0.0 && reflUv.x <= 1.0 && reflUv.y >= 0.0 && reflUv.y <= 1.0) {
+            vec3 r0 = texture2D(uReflectionMap, reflUv).rgb;
+            vec3 r1 = texture2D(uReflectionMap, clamp(reflUv + vec2(0.0, 0.009), 0.0, 1.0)).rgb;
+            vec3 r2 = texture2D(uReflectionMap, clamp(reflUv - vec2(0.0, 0.009), 0.0, 1.0)).rgb;
+            reflCol = min((r0 * 0.50 + (r1 + r2) * 0.25) * vec3(0.20, 0.23, 0.29), vec3(0.36));
+          }
+          reflCol += vec3(0.22, 0.27, 0.36) * rip * 0.24;
+        }
+        float reflWeight = pMaskE * fresnel * min(0.46, uReflectionStrength * 1.25);
+        float distFade = 1.0 - smoothstep(45.0, 175.0, length(vViewPosition));
+        totalEmissiveRadiance += (areaLight * shadowDip + puddleSpec + reflCol * reflWeight) * distFade;
+        `
+      );
+    };
+
+    const floorPbr = createForestFloorPbr();
+    this.shoulderMat = new THREE.MeshStandardMaterial({
+      map: floorPbr.map,
+      roughnessMap: floorPbr.roughnessMap,
+      normalMap: floorPbr.normalMap,
+      normalScale: new THREE.Vector2(0.9, 0.9),
+      roughness: 0.94,
+      metalness: 0.01,
+      envMapIntensity: 0.24,
+    });
+    // Shared soft even streetlamp pool + snow dusting on shoulder terrain (ZERO hard curb cutoff!)
+    this.shoulderMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSnowAmount = this.worldUniforms.uSnowAmount;
+      shader.uniforms.uLampCount = this.worldUniforms.uLampCount;
+      shader.uniforms.uLampPos = this.worldUniforms.uLampPos;
+      shader.uniforms.uLampCol = this.worldUniforms.uLampCol;
+      shader.vertexShader = `varying vec3 vSnowNormalW;\nvarying vec3 vWorldPosS;\n` + shader.vertexShader.replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>\nvec4 wps4 = modelMatrix * vec4(transformed, 1.0);\nvWorldPosS = wps4.xyz;\nvSnowNormalW = normalize(mat3(modelMatrix) * objectNormal);`
+      );
+      shader.fragmentShader = `uniform float uSnowAmount;\nuniform int uLampCount;\nuniform vec3 uLampPos[6];\nuniform vec3 uLampCol[6];\nvarying vec3 vSnowNormalW;\nvarying vec3 vWorldPosS;\n` + shader.fragmentShader
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>\nfloat snowCover = smoothstep(0.28, 0.90, vSnowNormalW.y) * uSnowAmount;\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.42, 0.50, 0.62), snowCover * 0.86);`
+        )
+        .replace(
+          '#include <emissivemap_fragment>',
+          `#include <emissivemap_fragment>\nvec3 shPool = vec3(0.0);\nvec3 shN = normalize(vSnowNormalW);\nfor (int i = 0; i < 6; i++) { if (i >= uLampCount) break; vec3 toL = uLampPos[i] - vWorldPosS; float dist2 = dot(toL, toL) + 165.0; float ndl = max(dot(shN, normalize(toL)), 0.0); float horiz = exp(-dot(toL.xz, toL.xz) / 480.0); shPool += uLampCol[i] * ((85.0 / dist2) * (0.4 + 0.6 * ndl) * 0.11 + horiz * 0.028); }\ntotalEmissiveRadiance += shPool * (diffuseColor.rgb * 1.45 + vec3(0.024)) * (1.0 - smoothstep(42.0, 155.0, length(vViewPosition)));`
+        );
+    };
+
+    const barkPbr = createBarkPbr();
+    this.barkMat = new THREE.MeshStandardMaterial({
+      map: barkPbr.map,
+      roughnessMap: barkPbr.roughnessMap,
+      normalMap: barkPbr.normalMap,
+      normalScale: new THREE.Vector2(1.55, 1.55),
+      roughness: 0.80,
+      metalness: 0.02,
+      envMapIntensity: 0.34,
+    });
+    this.birchBarkMat = new THREE.MeshStandardMaterial({
+      map: barkPbr.map,
+      roughnessMap: barkPbr.roughnessMap,
+      normalMap: barkPbr.normalMap,
+      normalScale: new THREE.Vector2(0.8, 0.8),
+      color: 0xaab0b6,
+      roughness: 0.86,
+      metalness: 0.02,
+      envMapIntensity: 0.32,
+    });
+
+    this.spruceMat = new THREE.MeshStandardMaterial({
+      map: createSpruceBoughTexture(),
+      color: 0xffffff, // Tinted per-instance via setColorAt!
+      roughness: 0.92,
+      metalness: 0.0,
+      alphaTest: 0.45,
+      envMapIntensity: 0.08,
+      side: THREE.DoubleSide,
+    });
+    this.attachSnowShader(this.spruceMat, 0.56, 'vec3(0.28, 0.35, 0.46)', 0.0);
+
+    this.spruceCoreMat = new THREE.MeshStandardMaterial({
+      color: 0x162218,
+      roughness: 0.95,
+      metalness: 0.0,
+      envMapIntensity: 0.06,
+    });
+    this.attachSnowShader(this.spruceCoreMat, 0.62, 'vec3(0.20, 0.26, 0.35)', 0.0);
+
+    this.leafMat = new THREE.MeshStandardMaterial({
+      map: createLeafClusterTexture(),
+      color: 0xffffff, // Tinted per-instance!
+      roughness: 0.92,
+      metalness: 0.0,
+      alphaTest: 0.46,
+      envMapIntensity: 0.07,
+      side: THREE.DoubleSide,
+    });
+    this.attachSnowShader(this.leafMat, 0.52, 'vec3(0.28, 0.35, 0.46)', 0.02);
+
+    this.grassMat = new THREE.MeshStandardMaterial({
+      map: createGrassClumpTexture(),
+      color: 0x6f865f,
+      roughness: 0.92,
+      metalness: 0.0,
+      alphaTest: 0.48,
+      envMapIntensity: 0.06,
+      side: THREE.DoubleSide,
+    });
+    this.attachSnowShader(this.grassMat, -0.1, 'vec3(0.32, 0.39, 0.50)', 0.28);
+
+    this.poleGeo = new THREE.CylinderGeometry(0.08, 0.13, 6.8, 8);
+    this.poleGeo.translate(0, 3.4, 0);
+    // Galvanized weathered steel pole material — DoubleSide ensures zero inverted-face culling in poles.glb!
+    this.poleMat = new THREE.MeshStandardMaterial({
+      color: 0x7c8794,
+      roughness: 0.34,
+      metalness: 0.82,
+      envMapIntensity: 1.05,
+      side: THREE.DoubleSide,
+    });
+    this.guardrailWoodMat = new THREE.MeshStandardMaterial({ color: 0x5c646e, roughness: 0.52, metalness: 0.58, envMapIntensity: 0.45 });
+    this.guardrailPostMat = new THREE.MeshStandardMaterial({ map: barkPbr.map, color: 0x42382f, roughness: 0.90, metalness: 0.02 });
+    this.chevronMat = new THREE.MeshStandardMaterial({ map: this.createChevronTexture(), roughness: 0.46, metalness: 0.16 });
+    this.markerPostMat = new THREE.MeshStandardMaterial({ color: 0x24282e, roughness: 0.78 });
+    this.markerReflectorMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0xffaa33).multiplyScalar(2.1) });
+    this.wireMat = new THREE.LineBasicMaterial({ color: 0x2c3644, transparent: true, opacity: 0.65 });
+
+    // Glowing HDR luminaire diffusers crossing bloom threshold cleanly (AC RainFX highway glow!)
+    this.warmBulbMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0xffb44c).multiplyScalar(3.8), fog: false });
+    this.coolBulbMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0xdceeff).multiplyScalar(3.4), fog: false });
+    this.warmConeMat = this.createSoftFogConeMaterial(0xffab42, 0.072);
+    this.coolConeMat = this.createSoftFogConeMaterial(0xc8def4, 0.058);
+
+    // Sleek visible misty volumetric beam cone descending onto the wet highway
+    this.coneGeo = new THREE.ConeGeometry(4.8, 7.2, 20, 1, true);
+    this.coneGeo.translate(0, -3.6, 0);
+    this.lampLensGeo = new THREE.BoxGeometry(0.56, 0.06, 0.28);
+    this.postGeo = new THREE.BoxGeometry(0.08, 0.92, 0.08);
+    this.postGeo.translate(0, 0.46, 0);
+    this.reflectorGeo = new THREE.PlaneGeometry(0.06, 0.16);
+    this.chevronGeo = new THREE.PlaneGeometry(0.68, 0.68);
+  }
+
+  private initLightingAndSky(shadowMapSize: number): void {
+    // Dramatic AC-style rainy night contrast: dark soil/underbrush shadows punctuated by bright headlights & warm sodium pools!
+    this.hemiLight = new THREE.HemisphereLight(0x364d6d, 0x090c11, 0.38);
+    this.scene.add(this.hemiLight);
+
+    // Cool moon rim light (non-shadow-casting so all shadow budget focuses tightly on the 9m x 9m streetlight box!)
+    this.moonLight = new THREE.DirectionalLight(0x9bbce6, 0.62);
+    this.moonLight.position.set(-18, 28, -14);
+    this.moonLight.castShadow = false;
+    this.scene.add(this.moonLight, this.moonLight.target);
+
+    // Tight-frustum 9m x 9m dynamic streetlight shadow caster (1024x1024, bias -0.0004!)
+    this.lampShadowLight = new THREE.DirectionalLight(0xffb454, 1.45);
+    this.lampShadowLight.castShadow = this.shadowsEnabled && this.shadowMode === 'dynamic';
+    this.lampShadowLight.shadow.mapSize.set(Math.min(1024, shadowMapSize), Math.min(1024, shadowMapSize));
+    this.lampShadowLight.shadow.camera.near = 1;
+    this.lampShadowLight.shadow.camera.far = 26;
+    this.lampShadowLight.shadow.camera.left = -4.5;
+    this.lampShadowLight.shadow.camera.right = 4.5;
+    this.lampShadowLight.shadow.camera.top = 4.5;
+    this.lampShadowLight.shadow.camera.bottom = -4.5;
+    this.lampShadowLight.shadow.bias = -0.0004;
+    this.lampShadowLight.shadow.normalBias = 0.014;
+    this.lampShadowLight.shadow.radius = 2.0;
+    this.scene.add(this.lampShadowLight, this.lampShadowLight.target);
+
+    const skyGeo = new THREE.SphereGeometry(360, 32, 18);
+    const skyMat = new THREE.ShaderMaterial({
+      uniforms: this.skyUniforms,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      vertexShader: /* glsl */ `varying vec3 vDir; void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uHorizonCol;
+        uniform vec3 uZenithCol;
+        uniform float uStarStrength;
+        uniform float uMoonStrength;
+        uniform float uTime;
+        varying vec3 vDir;
+        float hash31(vec3 p) {
+          p = fract(p * 0.3183099 + 0.1);
+          p *= 17.0;
+          return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+        }
+        void main() {
+          float h = clamp(vDir.y, 0.0, 1.0);
+          vec3 col = mix(uHorizonCol, uZenithCol, pow(h, 0.52));
+          // Crisp circular anti-aliased starfield in clear weather (zero blocky square pixels!)
+          if (uStarStrength > 0.01 && h > 0.05) {
+            vec3 p = vDir * 145.0;
+            vec3 cell = floor(p);
+            vec3 f = fract(p) - 0.5;
+            float n = hash31(cell);
+            if (n > 0.992) {
+              vec3 off = vec3(hash31(cell + 13.7), hash31(cell + 29.3), hash31(cell + 47.1)) - 0.5;
+              float d = length(f - off * 0.42);
+              float star = smoothstep(0.11, 0.015, d);
+              float tw = 0.68 + 0.32 * sin(uTime * (1.8 + n * 4.2) + n * 99.0);
+              col += vec3(0.78, 0.86, 1.0) * smoothstep(0.05, 0.22, h) * star * tw * uStarStrength * 0.90;
+            }
+          }
+          // Soft moon disc positioned high overhead-left (never burns through horizon fog straight ahead!)
+          vec3 moonDir = normalize(vec3(-0.55, 0.72, -0.42));
+          float md = max(dot(vDir, moonDir), 0.0);
+          col += vec3(0.62, 0.74, 0.92) * (pow(md, 140.0) * 0.45 + pow(md, 10.0) * 0.06) * uMoonStrength;
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    this.skyMesh = new THREE.Mesh(skyGeo, skyMat);
+    this.scene.add(this.skyMesh);
+
+    // Physical inverse-square falloff (decay = 2) pooled 6 streetlights alternating #ff9e2c & #d8ebff
+    for (let i = 0; i < 6; i++) {
+      const l = new THREE.PointLight(0xff9e2c, 0, 44, 2.0);
+      this.scene.add(l);
+      this.pooledLights.push(l);
+    }
+  }
+
+  private initRainSystem(count: number): void {
+    const positions = new Float32Array(count * 4 * 3);
+    const uvs = new Float32Array(count * 4 * 2);
+    const seeds = new Float32Array(count * 4 * 4);
+    const indices = new Uint32Array(count * 6);
+    for (let i = 0; i < count; i++) {
+      const sx = (Math.random() - 0.5) * 44;
+      const sy = Math.random() * 19;
+      const sz = (Math.random() - 0.5) * 52;
+      const spd = 0.78 + Math.random() * 0.48;
+      for (let v = 0; v < 4; v++) {
+        const vi = i * 4 + v;
+        uvs[vi * 2] = v === 1 || v === 2 ? 1 : 0;
+        uvs[vi * 2 + 1] = v >= 2 ? 1 : 0;
+        seeds[vi * 4] = sx; seeds[vi * 4 + 1] = sy; seeds[vi * 4 + 2] = sz; seeds[vi * 4 + 3] = spd;
+      }
+      const bi = i * 4;
+      indices.set([bi, bi + 1, bi + 2, bi, bi + 2, bi + 3], i * 6);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 4));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.precipUniforms,
+      transparent: true, depthWrite: false, blending: THREE.NormalBlending, side: THREE.DoubleSide,
+      vertexShader: /* glsl */ `
+        attribute vec4 aSeed;
+        uniform float uTime, uRainFall;
+        uniform vec3 uRainAdvect, uCarPos, uCarFwd, uCarVel, uWarmPos, uCoolPos;
+        varying vec2 vUv;
+        varying float vDistFade, vHeadScatter, vWarmScatter, vCoolScatter, vSpeedStretch;
+        void main() {
+          vUv = uv;
+          // True world-space rain advection modulo car-centered volume — ZERO random teleporting!
+          // Drops fall smoothly downward in world space; driving fast makes them stream naturally past the car!
+          float fallDist = uRainFall * aSeed.w;
+          vec3 box = vec3(40.0, 18.0, 48.0);
+          vec3 local = aSeed.xyz - vec3(uRainAdvect.x + fallDist * 0.08, fallDist, uRainAdvect.z);
+          vec3 wrapped = mod(local + box * 0.5, box) - box * 0.5;
+          vec3 worldBase = uCarPos + uCarFwd * 15.0 + vec3(wrapped.x, wrapped.y + 7.5, wrapped.z);
+
+          // True relative velocity vector (falling rain minus car velocity!)
+          vec3 rainWorldVel = vec3(-1.2, -16.5 * aSeed.w, -0.4);
+          vec3 relVel = rainWorldVel - uCarVel;
+          float relSpd = length(relVel);
+          vec3 fallDir = relVel / max(0.001, relSpd);
+          vec3 toCam = normalize(cameraPosition - worldBase);
+          vec3 sideAxis = cross(fallDir, toCam);
+          float sLen = length(sideAxis);
+          sideAxis = sLen > 0.001 ? sideAxis / sLen : vec3(1.0, 0.0, 0.0);
+
+          float streakLen = 0.24 + min(1.55, relSpd * 0.032);
+          float streakW = mix(0.0065, 0.0042, min(1.0, length(uCarVel) / 38.0));
+          vSpeedStretch = clamp(length(uCarVel) / 35.0, 0.0, 1.0);
+          vec3 wp = worldBase + sideAxis * ((uv.x - 0.5) * streakW) + fallDir * ((uv.y - 0.5) * streakLen);
+
+          float camDist = length(wp - cameraPosition);
+          vDistFade = smoothstep(2.0, 5.2, camDist) * (1.0 - smoothstep(20.0, 42.0, camDist));
+          vec3 fromCar = wp - (uCarPos + vec3(0.0, 0.72, 0.0));
+          float fcLen = max(0.001, length(fromCar));
+          vHeadScatter = smoothstep(0.76, 0.96, dot(fromCar / fcLen, uCarFwd)) * (1.0 - smoothstep(5.0, 38.0, fcLen));
+          vWarmScatter = 1.0 - smoothstep(1.2, 13.0, length(wp - uWarmPos));
+          vCoolScatter = 1.0 - smoothstep(1.2, 13.0, length(wp - uCoolPos));
+          gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        varying float vDistFade, vHeadScatter, vWarmScatter, vCoolScatter, vSpeedStretch;
+        void main() {
+          float shape = (1.0 - smoothstep(0.0, 0.5, abs(vUv.x - 0.5))) * smoothstep(0.0, 0.72, vUv.y) * smoothstep(1.0, 0.88, vUv.y);
+          float lit = vHeadScatter * 0.55 + (vWarmScatter + vCoolScatter) * 0.55;
+          // Translucent glassy slate streaks in darkness — only glint subtly warm/cool inside real light beams!
+          vec3 baseCol = vec3(0.32, 0.40, 0.52);
+          vec3 glintCol = vec3(0.88, 0.92, 0.98) * vHeadScatter * 0.45
+                        + vec3(0.95, 0.68, 0.34) * vWarmScatter * 0.45
+                        + vec3(0.74, 0.86, 0.98) * vCoolScatter * 0.40;
+          vec3 col = baseCol + glintCol;
+          float a = shape * vDistFade * (0.09 + lit * 0.24) * (1.0 - vSpeedStretch * 0.12);
+          if (a < 0.015) discard;
+          gl_FragColor = vec4(col, clamp(a, 0.0, 0.36));
+        }
+      `,
+    });
+    this.rainMesh = new THREE.Mesh(geo, mat);
+    this.rainMesh.frustumCulled = false;
+    this.scene.add(this.rainMesh);
+  }
+
+  private initSnowSystem(count: number): void {
+    const positions = new Float32Array(count * 4 * 3);
+    const uvs = new Float32Array(count * 4 * 2);
+    const seeds = new Float32Array(count * 4 * 4);
+    const indices = new Uint32Array(count * 6);
+    for (let i = 0; i < count; i++) {
+      const sx = (Math.random() - 0.5) * 44;
+      const sy = Math.random() * 18;
+      const sz = (Math.random() - 0.5) * 52;
+      const spd = 0.6 + Math.random() * 0.8;
+      for (let v = 0; v < 4; v++) {
+        const vi = i * 4 + v;
+        uvs[vi * 2] = v === 1 || v === 2 ? 1 : 0;
+        uvs[vi * 2 + 1] = v >= 2 ? 1 : 0;
+        seeds[vi * 4] = sx; seeds[vi * 4 + 1] = sy; seeds[vi * 4 + 2] = sz; seeds[vi * 4 + 3] = spd;
+      }
+      const bi = i * 4;
+      indices.set([bi, bi + 1, bi + 2, bi, bi + 2, bi + 3], i * 6);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 4));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.precipUniforms,
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+      vertexShader: /* glsl */ `
+        attribute vec4 aSeed; uniform float uTime; uniform vec3 uCarPos, uCarFwd, uWarmPos, uCoolPos;
+        varying vec2 vUv; varying float vDistFade, vHeadScatter, vWarmScatter;
+        void main() {
+          vUv = uv;
+          float t = uTime * (2.6 * aSeed.w);
+          float sx = mod(aSeed.x + sin(t * 0.8 + aSeed.z) * 1.4 - t * 0.35 + 22.0, 44.0) - 22.0;
+          float sy = mod(aSeed.y - t * 0.85, 18.0) - 1.0;
+          float sz = mod(aSeed.z + cos(t * 0.6 + aSeed.x) * 1.2 + 26.0, 52.0) - 26.0;
+          vec3 worldBase = uCarPos + uCarFwd * 15.0 + vec3(sx, sy, sz);
+          vec3 toCam = normalize(cameraPosition - worldBase);
+          vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), toCam));
+          vec3 up = normalize(cross(toCam, right));
+          float szF = 0.042 + fract(aSeed.w * 13.7) * 0.055;
+          vec3 wp = worldBase + right * ((uv.x - 0.5) * szF) + up * ((uv.y - 0.5) * szF);
+          float camDist = length(wp - cameraPosition);
+          vDistFade = smoothstep(1.8, 4.2, camDist) * (1.0 - smoothstep(22.0, 46.0, camDist));
+          vec3 fromCar = wp - (uCarPos + vec3(0.0, 0.7, 0.0));
+          vHeadScatter = smoothstep(0.55, 0.94, dot(normalize(fromCar + 0.0001), uCarFwd)) * (1.0 - smoothstep(6.0, 38.0, length(fromCar)));
+          vWarmScatter = 1.0 - smoothstep(2.0, 15.0, length(wp - uWarmPos));
+          gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv; varying float vDistFade, vHeadScatter, vWarmScatter;
+        void main() {
+          float r = length(vUv - 0.5) * 2.0;
+          float bokeh = smoothstep(1.0, 0.18, r);
+          vec3 col = vec3(0.76, 0.84, 0.95) * (0.34 + vHeadScatter * 0.58) + vec3(1.0, 0.74, 0.38) * vWarmScatter * 0.45;
+          float a = bokeh * vDistFade * (0.28 + vHeadScatter * 0.48 + vWarmScatter * 0.25);
+          if (a < 0.01) discard;
+          gl_FragColor = vec4(col, clamp(a, 0.0, 0.65));
+        }
+      `,
+    });
+    this.snowMesh = new THREE.Mesh(geo, mat);
+    this.snowMesh.frustumCulled = false;
+    this.scene.add(this.snowMesh);
+  }
+
+  private initMistSystem(count: number): void {
+    const positions = new Float32Array(count * 4 * 3);
+    const uvs = new Float32Array(count * 4 * 2);
+    const seeds = new Float32Array(count * 4 * 4);
+    const indices = new Uint32Array(count * 6);
+    for (let i = 0; i < count; i++) {
+      const sx = (Math.random() - 0.5) * 40;
+      const sy = Math.random() * 6.5;
+      const sz = (Math.random() - 0.5) * 48;
+      const spd = 0.5 + Math.random() * 0.7;
+      for (let v = 0; v < 4; v++) {
+        const vi = i * 4 + v;
+        uvs[vi * 2] = v === 1 || v === 2 ? 1 : 0;
+        uvs[vi * 2 + 1] = v >= 2 ? 1 : 0;
+        seeds[vi * 4] = sx; seeds[vi * 4 + 1] = sy; seeds[vi * 4 + 2] = sz; seeds[vi * 4 + 3] = spd;
+      }
+      const bi = i * 4;
+      indices.set([bi, bi + 1, bi + 2, bi, bi + 2, bi + 3], i * 6);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 4));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.precipUniforms,
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      vertexShader: /* glsl */ `
+        attribute vec4 aSeed; uniform float uTime; uniform vec3 uCarPos, uCarFwd;
+        varying vec2 vUv; varying float vFade;
+        void main() {
+          vUv = uv;
+          float sx = mod(aSeed.x + uTime * aSeed.w * 0.45 + 20.0, 40.0) - 20.0;
+          vec3 worldBase = uCarPos + uCarFwd * 16.0 + vec3(sx, aSeed.y, aSeed.z);
+          vec3 toCam = normalize(cameraPosition - worldBase);
+          vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), toCam));
+          vec3 up = normalize(cross(toCam, right));
+          float sz = 4.2 + fract(aSeed.w * 7.1) * 3.2;
+          vec3 wp = worldBase + right * ((uv.x - 0.5) * sz * 1.8) + up * ((uv.y - 0.5) * sz * 0.7);
+          float camDist = length(wp - cameraPosition);
+          vFade = smoothstep(3.5, 9.0, camDist) * (1.0 - smoothstep(26.0, 48.0, camDist));
+          gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv; varying float vFade;
+        void main() {
+          float d = length((vUv - 0.5) * vec2(2.0, 2.0));
+          float a = smoothstep(1.0, 0.1, d) * vFade * 0.048;
+          if (a < 0.005) discard;
+          gl_FragColor = vec4(0.46, 0.54, 0.64, a);
+        }
+      `,
+    });
+    this.mistMesh = new THREE.Mesh(geo, mat);
+    this.mistMesh.frustumCulled = false;
+    this.scene.add(this.mistMesh);
+  }
+
+  public setWeather(mode: WeatherMode): void {
+    this.weather = mode;
+    this.rainMesh.visible = mode === 'rain';
+    this.snowMesh.visible = mode === 'snow';
+    this.mistMesh.visible = mode === 'foggy';
+
+    if (mode === 'rain') {
+      this.worldUniforms.uReflectionStrength.value = 0.44;
+      this.worldUniforms.uSnowAmount.value = 0.0;
+      this.warmConeMat.uniforms.uOpacity.value = 0.072;
+      this.coolConeMat.uniforms.uOpacity.value = 0.058;
+      this.skyUniforms.uHorizonCol.value.setHex(0x050910);
+      this.skyUniforms.uZenithCol.value.setHex(0x020408);
+      this.skyUniforms.uStarStrength.value = 0.0;
+      this.skyUniforms.uMoonStrength.value = 0.24;
+      this.hemiLight.color.setHex(0x2d4464);
+      this.hemiLight.groundColor.setHex(0x05070a);
+      this.hemiLight.intensity = 0.34;
+      this.moonLight.color.setHex(0x9cbbe0);
+      this.moonLight.intensity = 0.56;
+    } else if (mode === 'foggy') {
+      this.worldUniforms.uReflectionStrength.value = 0.16;
+      this.worldUniforms.uSnowAmount.value = 0.0;
+      this.warmConeMat.uniforms.uOpacity.value = 0.135;
+      this.coolConeMat.uniforms.uOpacity.value = 0.110;
+      this.skyUniforms.uHorizonCol.value.setHex(0x283546);
+      this.skyUniforms.uZenithCol.value.setHex(0x16202c);
+      this.skyUniforms.uStarStrength.value = 0.0;
+      this.skyUniforms.uMoonStrength.value = 0.10;
+      this.hemiLight.color.setHex(0x56708c);
+      this.hemiLight.groundColor.setHex(0x141a1e);
+      this.hemiLight.intensity = 0.56;
+      this.moonLight.color.setHex(0xaec2d8);
+      this.moonLight.intensity = 0.56;
+    } else if (mode === 'snow') {
+      this.worldUniforms.uReflectionStrength.value = 0.0;
+      this.worldUniforms.uSnowAmount.value = 0.84;
+      this.warmConeMat.uniforms.uOpacity.value = 0.088;
+      this.coolConeMat.uniforms.uOpacity.value = 0.072;
+      this.skyUniforms.uHorizonCol.value.setHex(0x202d40);
+      this.skyUniforms.uZenithCol.value.setHex(0x0e1726);
+      this.skyUniforms.uStarStrength.value = 0.0;
+      this.skyUniforms.uMoonStrength.value = 0.42;
+      this.hemiLight.color.setHex(0x587396);
+      this.hemiLight.groundColor.setHex(0x161d28);
+      this.hemiLight.intensity = 0.48;
+      this.moonLight.color.setHex(0xb4cce8);
+      this.moonLight.intensity = 0.72;
+    } else {
+      // clear blue-hour starry rally night!
+      this.worldUniforms.uReflectionStrength.value = 0.0;
+      this.worldUniforms.uSnowAmount.value = 0.0;
+      this.warmConeMat.uniforms.uOpacity.value = 0.042;
+      this.coolConeMat.uniforms.uOpacity.value = 0.036;
+      this.skyUniforms.uHorizonCol.value.setHex(0x142032);
+      this.skyUniforms.uZenithCol.value.setHex(0x060b14);
+      this.skyUniforms.uStarStrength.value = 1.0;
+      this.skyUniforms.uMoonStrength.value = 0.96;
+      this.hemiLight.color.setHex(0x46668f);
+      this.hemiLight.groundColor.setHex(0x0c1112);
+      this.hemiLight.intensity = 0.44;
+      this.moonLight.color.setHex(0xbcd4f0);
+      this.moonLight.intensity = 1.08;
+    }
+  }
+
+  public setQuality(
+    maxLights: number,
+    treeDensity: number,
+    reflectionScale: number,
+    shadowsEnabled: boolean,
+    shadowMode: 'ao' | 'dynamic' = 'dynamic',
+    renderDistance = 320,
+    rainCount = 2200
+  ): void {
+    this.maxLights = Math.min(6, maxLights);
+    if (Math.abs(treeDensity - this.treeDensity) > 0.08) {
+      this.treeDensity = treeDensity;
+      this.reset();
+    }
+    this.shadowsEnabled = shadowsEnabled;
+    this.shadowMode = shadowMode;
+    this.renderDistance = Math.max(150, Math.min(800, renderDistance));
+    this.lampShadowLight.castShadow = shadowsEnabled && shadowMode === 'dynamic';
+    this.activeRainCount = Math.max(400, Math.min(this.maxRainCount, Math.round(rainCount)));
+    if (this.rainMesh?.geometry) {
+      this.rainMesh.geometry.setDrawRange(0, this.activeRainCount * 6);
+    }
+    if (Math.abs(reflectionScale - this.reflectionScale) > 0.02) {
+      this.reflectionScale = reflectionScale;
+      if (reflectionScale > 0.01) {
+        this.reflectionRT.setSize(
+          Math.max(128, Math.round(window.innerWidth * this.reflectionScale)),
+          Math.max(128, Math.round(window.innerHeight * this.reflectionScale))
+        );
+      }
+    }
+  }
+
+  public resizeReflection(w: number, h: number): void {
+    this.reflectionRT.setSize(Math.max(128, Math.round(w * this.reflectionScale)), Math.max(128, Math.round(h * this.reflectionScale)));
+  }
+
+  public setAllChunksVisible(visible: boolean): void {
+    for (const ch of this.chunks.values()) ch.group.visible = visible;
+  }
+
+  public cullChunksForCamera(cam: THREE.PerspectiveCamera): void {
+    this.tmpProjScreen.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    this.tmpFrustum.setFromProjectionMatrix(this.tmpProjScreen);
+    this.tmpCamFwd.set(0, 0, -1).applyQuaternion(cam.quaternion);
+
+    for (const ch of this.chunks.values()) {
+      this.tmpToChunk.subVectors(ch.center, cam.position);
+      const dist = this.tmpToChunk.length();
+      const fwdDot = this.tmpToChunk.dot(this.tmpCamFwd);
+      if (dist < 60) {
+        ch.group.visible = true;
+      } else if (fwdDot < -22) {
+        ch.group.visible = false;
+      } else {
+        this.tmpSphere.set(ch.center, ch.radius);
+        ch.group.visible = this.tmpFrustum.intersectsSphere(this.tmpSphere);
+      }
+    }
+  }
+
+  public renderRoadReflection(
+    renderer: THREE.WebGLRenderer,
+    mainCam: THREE.PerspectiveCamera,
+    roadY: number,
+    hideObj?: THREE.Object3D
+  ): void {
+    if (this.reflectionScale < 0.02 || this.worldUniforms.uReflectionStrength.value < 0.04) return;
+    this.reflectionCamera.fov = mainCam.fov;
+    this.reflectionCamera.aspect = mainCam.aspect;
+    this.reflectionCamera.near = mainCam.near;
+    this.reflectionCamera.far = mainCam.far;
+    this.reflectionCamera.updateProjectionMatrix();
+    this.reflectionCamera.position.set(mainCam.position.x, 2 * roadY - mainCam.position.y, mainCam.position.z);
+    this.tmpLookDir.set(0, 0, -1).applyQuaternion(mainCam.quaternion);
+    this.tmpTarget.copy(mainCam.position).add(this.tmpLookDir);
+    this.tmpTarget.y = 2 * roadY - this.tmpTarget.y;
+    this.reflectionCamera.up.set(0, 1, 0);
+    this.reflectionCamera.lookAt(this.tmpTarget);
+    this.reflectionCamera.updateMatrixWorld(true);
+
+    this.textureMatrix.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
+    this.textureMatrix.multiply(this.reflectionCamera.projectionMatrix);
+    this.textureMatrix.multiply(this.reflectionCamera.matrixWorldInverse);
+    this.worldUniforms.uTextureMatrix.value.copy(this.textureMatrix);
+
+    this.hiddenRoadBuf.length = 0;
+    for (const ch of this.chunks.values()) {
+      if (!ch.group.visible) continue;
+      const roadObj = ch.group.getObjectByName('__road_mesh__');
+      if (roadObj && roadObj.visible) { roadObj.visible = false; this.hiddenRoadBuf.push(roadObj); }
+    }
+    const prevRain = this.rainMesh.visible;
+    const prevSnow = this.snowMesh.visible;
+    const prevMist = this.mistMesh.visible;
+    const prevHide = hideObj ? hideObj.visible : false;
+    this.rainMesh.visible = false;
+    this.snowMesh.visible = false;
+    this.mistMesh.visible = false;
+    if (hideObj) hideObj.visible = false;
+    const prevTarget = renderer.getRenderTarget();
+    renderer.setRenderTarget(this.reflectionRT);
+    renderer.render(this.scene, this.reflectionCamera);
+    renderer.setRenderTarget(prevTarget);
+    this.rainMesh.visible = prevRain;
+    this.snowMesh.visible = prevSnow;
+    this.mistMesh.visible = prevMist;
+    if (hideObj) hideObj.visible = prevHide;
+    for (let i = 0; i < this.hiddenRoadBuf.length; i++) this.hiddenRoadBuf[i].visible = true;
+  }
+
+  public reset(): void {
+    for (const chunk of this.chunks.values()) this.disposeChunk(chunk);
+    this.chunks.clear();
+    this.activeLamps = [];
+  }
+
+  private buildChunk(track: TrackGenerator, index: number): WorldChunk {
+    const s0 = index * CHUNK_LEN;
+    const s1 = s0 + CHUNK_LEN;
+    const group = new THREE.Group();
+    const obstacles: RoadsideObstacle[] = [];
+
+    // 1. Road ribbon + wide smoothly-rolling textured forest terrain (ZERO flat black boundary walls!)
+    const segs = 24, latDivs = 4;
+    const rPos: number[] = [], rUv: number[] = [], rPud: number[] = [], rIdx: number[] = [];
+    const tPos: number[] = [], tUv: number[] = [], tIdx: number[] = [];
+    const halfW = ROAD_HALF_WIDTH;
+    const midW = TERRAIN_MID_W;
+    const farW = TERRAIN_FAR_W; // Wide gentle rolling mossy hills blending straight into fog!
+
+    for (let i = 0; i <= segs; i++) {
+      const s = s0 + (i / segs) * CHUNK_LEN;
+      const sp = track.sampleAtS(s);
+      const v = s * 0.168, bs = Math.sin(sp.bank);
+      for (let j = 0; j <= latDivs; j++) {
+        const u = j / latDivs, lat = (u - 0.5) * 2 * halfW;
+        rPos.push(sp.x + sp.rx * lat, sp.y + lat * bs + (1 - (lat / halfW) ** 2) * 0.028, sp.z + sp.rz * lat);
+        rUv.push(u, v); rPud.push(sp.puddle);
+      }
+      if (i < segs) {
+        const row = latDivs + 1;
+        for (let j = 0; j < latDivs; j++) {
+          const a = i * row + j;
+          rIdx.push(a, a + 1, a + row, a + 1, a + row + 1, a + row);
+        }
+      }
+
+      // Clamp inner-curve reach so tight hairpins never invert or fold terrain into jagged spikes!
+      const absCurv = Math.max(0.0005, Math.abs(sp.curvature));
+      const farWL = sp.curvature > 0 ? Math.min(farW, 0.72 / absCurv) : farW;
+      const farWR = sp.curvature < 0 ? Math.min(farW, 0.72 / absCurv) : farW;
+      const midWL = Math.min(midW, farWL * 0.48);
+      const midWR = Math.min(midW, farWR * 0.48);
+      const edgeW = halfW - 0.18;
+
+      const yEdgeL = -halfW * bs + getTerrainHeightOffset(s, edgeW, -1);
+      const yMidL = getTerrainHeightOffset(s, midWL, -1);
+      const yFarL = getTerrainHeightOffset(s, farWL, -1);
+      const yEdgeR = halfW * bs + getTerrainHeightOffset(s, edgeW, 1);
+      const yMidR = getTerrainHeightOffset(s, midWR, 1);
+      const yFarR = getTerrainHeightOffset(s, farWR, 1);
+
+      // 6 vertices per slice: farL, midL, edgeL, edgeR, midR, farR
+      tPos.push(
+        sp.x - sp.rx * farWL, sp.y + yFarL, sp.z - sp.rz * farWL,
+        sp.x - sp.rx * midWL, sp.y + yMidL, sp.z - sp.rz * midWL,
+        sp.x - sp.rx * edgeW, sp.y + yEdgeL, sp.z - sp.rz * edgeW,
+        sp.x + sp.rx * edgeW, sp.y + yEdgeR, sp.z + sp.rz * edgeW,
+        sp.x + sp.rx * midWR, sp.y + yMidR, sp.z + sp.rz * midWR,
+        sp.x + sp.rx * farWR, sp.y + yFarR, sp.z + sp.rz * farWR
+      );
+      tUv.push(
+        0, v * 0.72,
+        2.6, v * 0.72,
+        4.2, v * 0.72,
+        5.8, v * 0.72,
+        7.4, v * 0.72,
+        10.0, v * 0.72
+      );
+      if (i < segs) {
+        const ti = i * 6;
+        tIdx.push(
+          ti, ti + 1, ti + 6, ti + 1, ti + 7, ti + 6,
+          ti + 1, ti + 2, ti + 7, ti + 2, ti + 8, ti + 7,
+          ti + 3, ti + 4, ti + 9, ti + 4, ti + 10, ti + 9,
+          ti + 4, ti + 5, ti + 10, ti + 5, ti + 11, ti + 10
+        );
+      }
+    }
+
+    const rGeo = new THREE.BufferGeometry();
+    rGeo.setAttribute('position', new THREE.Float32BufferAttribute(rPos, 3));
+    rGeo.setAttribute('uv', new THREE.Float32BufferAttribute(rUv, 2));
+    rGeo.setAttribute('aPuddle', new THREE.Float32BufferAttribute(rPud, 1));
+    rGeo.setIndex(rIdx); rGeo.computeVertexNormals();
+    const roadMesh = new THREE.Mesh(rGeo, this.roadMat);
+    roadMesh.name = '__road_mesh__';
+    roadMesh.receiveShadow = true;
+    group.add(roadMesh);
+
+    const tGeo = new THREE.BufferGeometry();
+    tGeo.setAttribute('position', new THREE.Float32BufferAttribute(tPos, 3));
+    tGeo.setAttribute('uv', new THREE.Float32BufferAttribute(tUv, 2));
+    tGeo.setIndex(tIdx); tGeo.computeVertexNormals();
+    const terrMesh = new THREE.Mesh(tGeo, this.shoulderMat);
+    terrMesh.receiveShadow = true;
+    group.add(terrMesh);
+
+    // 2. Realistic Multi-Species Boreal Forest (Norway Spruce + inner core + Alder + Silver Birch!)
+    const trees = track.getTreesInRange(s0, s1, this.treeDensity * 0.94);
+    if (trees.length > 0) {
+      const spruces = trees.filter((t) => t.variant < 2);
+      const alders = trees.filter((t) => t.variant === 2);
+      const birches = trees.filter((t) => t.variant === 3);
+
+      const spruceTints = [0x82ab7d, 0x6f987c, 0x8fad7d, 0x628a68, 0x76997e];
+      const leafTints = [0x86ab76, 0x98a866, 0x709666, 0xa2945c];
+
+      const addSpruce = (list: typeof trees) => {
+        if (list.length === 0) return;
+        const tIM = new THREE.InstancedMesh(this.spruceTrunkGeo, this.barkMat, list.length);
+        const cIM = new THREE.InstancedMesh(this.spruceCoreGeo, this.spruceCoreMat, list.length);
+        const fIM = new THREE.InstancedMesh(this.spruceFoliageGeo, this.spruceMat, list.length);
+        tIM.castShadow = this.shadowsEnabled;
+        fIM.receiveShadow = true;
+        list.forEach((t, i) => {
+          this.tmpDummy.position.set(t.x, t.y - 0.15, t.z);
+          this.tmpDummy.rotation.set(Math.sin(t.id * 1.3) * 0.03, t.rotY, Math.cos(t.id * 0.9) * 0.03);
+          const sc = t.scale * 0.96;
+          this.tmpDummy.scale.set(sc, sc * (0.9 + (t.id % 5) * 0.07), sc);
+          this.tmpDummy.updateMatrix();
+          tIM.setMatrixAt(i, this.tmpDummy.matrix);
+          cIM.setMatrixAt(i, this.tmpDummy.matrix);
+          fIM.setMatrixAt(i, this.tmpDummy.matrix);
+          this.tmpColor.setHex(spruceTints[t.id % spruceTints.length]);
+          fIM.setColorAt(i, this.tmpColor);
+        });
+        tIM.instanceMatrix.needsUpdate = true;
+        cIM.instanceMatrix.needsUpdate = true;
+        fIM.instanceMatrix.needsUpdate = true;
+        if (fIM.instanceColor) fIM.instanceColor.needsUpdate = true;
+        group.add(tIM, cIM, fIM);
+      };
+
+      const addBroadleaf = (list: typeof trees, bark: THREE.Material) => {
+        if (list.length === 0) return;
+        const tIM = new THREE.InstancedMesh(this.alderTrunkGeo, bark, list.length);
+        const fIM = new THREE.InstancedMesh(this.alderFoliageGeo, this.leafMat, list.length);
+        fIM.receiveShadow = true;
+        list.forEach((t, i) => {
+          this.tmpDummy.position.set(t.x, t.y - 0.12, t.z);
+          this.tmpDummy.rotation.set(0, t.rotY, 0);
+          const sc = t.scale * 0.92;
+          this.tmpDummy.scale.set(sc, sc * (0.88 + (t.id % 4) * 0.08), sc);
+          this.tmpDummy.updateMatrix();
+          tIM.setMatrixAt(i, this.tmpDummy.matrix);
+          fIM.setMatrixAt(i, this.tmpDummy.matrix);
+          this.tmpColor.setHex(leafTints[t.id % leafTints.length]);
+          fIM.setColorAt(i, this.tmpColor);
+        });
+        tIM.instanceMatrix.needsUpdate = true;
+        fIM.instanceMatrix.needsUpdate = true;
+        if (fIM.instanceColor) fIM.instanceColor.needsUpdate = true;
+        group.add(tIM, fIM);
+      };
+
+      addSpruce(spruces);
+      addBroadleaf(alders, this.barkMat);
+      addBroadleaf(birches, this.birchBarkMat);
+
+      trees.forEach((t, ti) => {
+        const sp = track.sampleAtS(s0 + (ti / trees.length) * CHUNK_LEN);
+        if (Math.hypot(t.x - sp.x, t.z - sp.z) < ROAD_HALF_WIDTH + 9.2) {
+          obstacles.push({ id: t.id, x: t.x, y: t.y, z: t.z, radius: t.trunkRadius, kind: 'tree' });
+        }
+      });
+    }
+
+    // 3. Roadside shrubs, sedge grass tufts & mossy rocks seated accurately on shared terrain elevation!
+    const shrubCount = 26;
+    const sim = new THREE.InstancedMesh(this.shrubGeo, this.leafMat, shrubCount);
+    for (let k = 0; k < shrubCount; k++) {
+      const s = s0 + ((k + 0.4) / shrubCount) * CHUNK_LEN;
+      const sp = track.sampleAtS(s);
+      const side: -1 | 1 = k % 2 === 0 ? -1 : 1;
+      const dist = ROAD_HALF_WIDTH + 2.9 + ((k * 3.17) % 8.4);
+      const gy = sp.y + getTerrainHeightOffset(s, dist, side);
+      this.tmpDummy.position.set(sp.x + sp.rx * side * dist, gy - 0.08, sp.z + sp.rz * side * dist);
+      this.tmpDummy.rotation.set(0, k * 1.87, 0);
+      const sc = 0.85 + ((k * 0.37) % 0.85);
+      this.tmpDummy.scale.set(sc, sc * 0.9, sc);
+      this.tmpDummy.updateMatrix();
+      sim.setMatrixAt(k, this.tmpDummy.matrix);
+      this.tmpColor.setHex(k % 3 === 0 ? 0x455f42 : 0x526a48);
+      sim.setColorAt(k, this.tmpColor);
+    }
+    sim.instanceMatrix.needsUpdate = true;
+    if (sim.instanceColor) sim.instanceColor.needsUpdate = true;
+    group.add(sim);
+
+    const grassCount = 76;
+    const gim = new THREE.InstancedMesh(this.grassClumpGeo, this.grassMat, grassCount);
+    for (let g = 0; g < grassCount; g++) {
+      const s = s0 + ((g + 0.3) / grassCount) * CHUNK_LEN;
+      const sp = track.sampleAtS(s);
+      const side: -1 | 1 = g % 2 === 0 ? -1 : 1;
+      const dist = ROAD_HALF_WIDTH + 0.36 + ((g * 1.93) % 6.2);
+      const gy = sp.y + getTerrainHeightOffset(s, dist, side);
+      this.tmpDummy.position.set(sp.x + sp.rx * side * dist, gy - 0.05, sp.z + sp.rz * side * dist);
+      this.tmpDummy.rotation.set(0, g * 2.39, 0);
+      const sc = 0.85 + ((g * 0.47) % 1.05);
+      this.tmpDummy.scale.set(sc, sc * (0.72 + ((g * 0.31) % 0.5)), sc);
+      this.tmpDummy.updateMatrix();
+      gim.setMatrixAt(g, this.tmpDummy.matrix);
+    }
+    gim.instanceMatrix.needsUpdate = true;
+    group.add(gim);
+
+    const rockCount = 6;
+    const rim = new THREE.InstancedMesh(this.rockGeo, this.rockMat, rockCount);
+    for (let r = 0; r < rockCount; r++) {
+      const s = s0 + ((r + 0.5) / rockCount) * CHUNK_LEN;
+      const sp = track.sampleAtS(s);
+      const side: -1 | 1 = r % 2 === 0 ? -1 : 1;
+      const dist = ROAD_HALF_WIDTH + 2.8 + ((r * 2.7) % 4.0);
+      const gy = sp.y + getTerrainHeightOffset(s, dist, side);
+      this.tmpDummy.position.set(sp.x + sp.rx * side * dist, gy - 0.02, sp.z + sp.rz * side * dist);
+      this.tmpDummy.rotation.set(r * 0.7, r * 1.9, r * 0.4);
+      this.tmpDummy.scale.set(1.2 + (r % 3) * 0.4, 0.55 + (r % 2) * 0.25, 1.0 + (r % 2) * 0.5);
+      this.tmpDummy.updateMatrix();
+      rim.setMatrixAt(r, this.tmpDummy.matrix);
+    }
+    rim.instanceMatrix.needsUpdate = true;
+    group.add(rim);
+
+    // 4. Globally-aligned curve delineator posts, W-beam guardrails & properly-aimed chevrons!
+    const firstGuardS = Math.ceil(s0 / 14) * 14;
+    for (let s = firstGuardS; s < s1; s += 14) {
+      const sp = track.sampleAtS(s);
+      if (Math.abs(sp.curvature) < 0.0040) continue;
+      const outSide: -1 | 1 = sp.curvature > 0 ? 1 : -1;
+      const guardDist = ROAD_HALF_WIDTH + 0.68;
+      const px = sp.x + sp.rx * outSide * guardDist, pz = sp.z + sp.rz * outSide * guardDist;
+      const gy = sp.y + getTerrainHeightOffset(s, guardDist, outSide);
+      const post = new THREE.Mesh(this.postGeo, this.guardrailPostMat);
+      post.position.set(px, gy - 0.04, pz); post.rotation.y = sp.heading; group.add(post);
+      const refl = new THREE.Mesh(this.reflectorGeo, this.markerReflectorMat);
+      refl.position.set(px - sp.tx * 0.045, gy + 0.72, pz - sp.tz * 0.045); refl.rotation.y = sp.heading; group.add(refl);
+      if (Math.abs(sp.curvature) > 0.009 && Math.abs(Math.floor(s)) % 28 < 14) {
+        // Painted chevron points '>' (+X) on its +Z face (facing driver!).
+        // Left turn (outSide=+1) flips X so it points '<' (LEFT); right turn keeps '>' (RIGHT) facing driver!
+        const sign = new THREE.Mesh(this.chevronGeo, this.chevronMat);
+        sign.position.set(px + sp.rx * outSide * 0.48, gy + 1.05, pz + sp.rz * outSide * 0.48);
+        sign.rotation.y = sp.heading + (outSide > 0 ? -0.14 : 0.14);
+        sign.scale.x = outSide > 0 ? -1 : 1;
+        group.add(sign);
+      }
+      if (Math.abs(sp.curvature) > 0.0072) {
+        const sp2 = track.sampleAtS(s + 14);
+        const out2: -1 | 1 = sp2.curvature > 0 ? 1 : -1;
+        if (out2 === outSide) {
+          const p2x = sp2.x + sp2.rx * outSide * guardDist, p2z = sp2.z + sp2.rz * outSide * guardDist;
+          const gy2 = sp2.y + getTerrainHeightOffset(s + 14, guardDist, outSide);
+          const beam = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.24, Math.hypot(p2x - px, p2z - pz)), this.guardrailWoodMat);
+          beam.position.set((px + p2x) * 0.5, (gy + gy2) * 0.5 + 0.58, (pz + p2z) * 0.5);
+          beam.lookAt(p2x, gy2 + 0.58, p2z);
+          group.add(beam);
+        }
+      }
+    }
+
+    // 5. Properly centered `poles.glb` streetlights with recessed luminaire diffuser + wide fog wash curtain (NO dot sprites!)
+    const lamps = track.getLampsInRange(s0, s1);
+    const wireLamps = track.getLampsInRange(s0, s1 + 42);
+    if (lamps.length > 0) {
+      const poleIM = new THREE.InstancedMesh(this.poleGeo, this.poleMat, lamps.length);
+      poleIM.frustumCulled = false;
+      poleIM.receiveShadow = true;
+      const poleDist = ROAD_HALF_WIDTH + 0.90;
+      lamps.forEach((lp, i) => {
+        const sp = track.sampleAtS(lp.s);
+        const baseY = sp.y + getTerrainHeightOffset(lp.s, poleDist, lp.side) - 0.18;
+        // Single_arm base is centered at (0,0,0), arm extends along -X!
+        const rotY = lp.heading + (lp.side < 0 ? Math.PI : 0);
+        this.tmpDummy.position.set(lp.poleX, baseY, lp.poleZ);
+        this.tmpDummy.rotation.set(0, rotY, 0);
+        this.tmpDummy.scale.setScalar(1);
+        this.tmpDummy.updateMatrix();
+        poleIM.setMatrixAt(i, this.tmpDummy.matrix);
+
+        const cosR = Math.cos(rotY);
+        const sinR = Math.sin(rotY);
+        const tipX = lp.poleX + this.poleArmTip.x * cosR + this.poleArmTip.z * sinR;
+        const tipZ = lp.poleZ - this.poleArmTip.x * sinR + this.poleArmTip.z * cosR;
+        const tipY = baseY + this.poleArmTip.y;
+        lp.x = tipX;
+        lp.y = tipY;
+        lp.z = tipZ;
+
+        const lens = new THREE.Mesh(this.lampLensGeo, lp.warm ? this.warmBulbMat : this.coolBulbMat);
+        lens.position.set(tipX, tipY - 0.03, tipZ);
+        lens.rotation.y = rotY;
+        const cone = new THREE.Mesh(this.coneGeo, lp.warm ? this.warmConeMat : this.coolConeMat);
+        cone.position.set(tipX, tipY - 0.05, tipZ);
+        group.add(lens, cone);
+
+        obstacles.push({ id: 100000 + Math.round(lp.s * 10) + (lp.side > 0 ? 1 : 0), x: lp.poleX, y: baseY, z: lp.poleZ, radius: 0.24, kind: 'pole' });
+      });
+      poleIM.instanceMatrix.needsUpdate = true;
+      poleIM.castShadow = this.shadowsEnabled;
+      group.add(poleIM);
+
+      // Connect powerline wires seamlessly across chunk boundaries — ONLY between consecutive lamps on the SAME side!
+      for (let i = 0; i < wireLamps.length - 1; i++) {
+        const a = wireLamps[i];
+        const b = wireLamps[i + 1];
+        if (a.s < s0 || a.s >= s1) continue;
+        if (a.side !== b.side) continue;
+        const spa = track.sampleAtS(a.s);
+        const spb = track.sampleAtS(b.s);
+        const ya = spa.y + getTerrainHeightOffset(a.s, poleDist, a.side) - 0.18 + this.poleHeight - 0.35;
+        const yb = spb.y + getTerrainHeightOffset(b.s, poleDist, b.side) - 0.18 + this.poleHeight - 0.35;
+        const wGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(a.poleX, ya, a.poleZ),
+          new THREE.Vector3((a.poleX + b.poleX) * 0.5, (ya + yb) * 0.5 - 0.55, (a.poleZ + b.poleZ) * 0.5),
+          new THREE.Vector3(b.poleX, yb, b.poleZ),
+        ]);
+        group.add(new THREE.Line(wGeo, this.wireMat));
+      }
+    }
+
+    if (track.mode === 'sprint' && s0 <= SPRINT_DISTANCE_M && s1 >= SPRINT_DISTANCE_M) {
+      const fsp = track.sampleAtS(SPRINT_DISTANCE_M);
+      const arch = new THREE.Group(); arch.position.set(fsp.x, fsp.y, fsp.z); arch.rotation.y = fsp.heading;
+      const legGeo = new THREE.BoxGeometry(0.3, 5.4, 0.3);
+      const l1 = new THREE.Mesh(legGeo, this.poleMat); l1.position.set(-(ROAD_HALF_WIDTH + 0.65), 2.7, 0);
+      const l2 = new THREE.Mesh(legGeo, this.poleMat); l2.position.set(ROAD_HALF_WIDTH + 0.65, 2.7, 0);
+      const bar = new THREE.Mesh(new THREE.BoxGeometry((ROAD_HALF_WIDTH + 0.85) * 2, 0.88, 0.36), this.markerPostMat); bar.position.set(0, 5.1, 0);
+      const strip = new THREE.Mesh(new THREE.BoxGeometry(ROAD_HALF_WIDTH * 1.9, 0.14, 0.4), new THREE.MeshBasicMaterial({ color: new THREE.Color(0xffaa33).multiplyScalar(1.9) })); strip.position.set(0, 4.74, 0);
+      arch.add(l1, l2, bar, strip); group.add(arch);
+    }
+
+    const mid = track.sampleAtS((s0 + s1) * 0.5);
+    const center = new THREE.Vector3(mid.x, mid.y + 4, mid.z);
+    this.scene.add(group);
+    return { index, s0, s1, group, center, radius: CHUNK_LEN * 1.0 + farW * 0.5, lamps, obstacles };
+  }
+
+  private disposeChunk(chunk: WorldChunk): void {
+    this.scene.remove(chunk.group);
+    const shared = new Set<THREE.BufferGeometry>([
+      this.poleGeo, this.spruceTrunkGeo, this.spruceFoliageGeo, this.spruceCoreGeo,
+      this.alderTrunkGeo, this.alderFoliageGeo, this.shrubGeo, this.grassClumpGeo,
+      this.rockGeo, this.coneGeo, this.lampLensGeo,
+      this.postGeo, this.reflectorGeo, this.chevronGeo,
+    ]);
+    chunk.group.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Line) {
+        if (!shared.has(obj.geometry)) obj.geometry.dispose();
+      }
+    });
+  }
+
+  /**
+   * Computes local cockpit overhead passing-lamp light/shadow sweep vectors from actual nearest world lamps!
+   */
+  public getLampSweepSample(carX: number, carY: number, carZ: number, carHeading: number): LampSweepSample {
+    const out = this.sweepSampleOut;
+    out.warmWeight = 0;
+    out.coolWeight = 0;
+    if (this.sortedLampsBuf.length === 0) return out;
+
+    const cosH = Math.cos(carHeading);
+    const sinH = Math.sin(carHeading);
+    for (let i = 0; i < Math.min(6, this.sortedLampsBuf.length); i++) {
+      const lp = this.sortedLampsBuf[i];
+      const dx = lp.x - carX;
+      const dz = lp.z - carZ;
+      const dist = Math.hypot(dx, dz);
+      const w = Math.max(0, 1 - dist / 26);
+      if (w <= 0) continue;
+      // Rotate world offset into cockpit local frame
+      const lx = dx * cosH - dz * sinH;
+      const lz = dx * sinH + dz * cosH;
+      if (lp.warm && w > out.warmWeight) {
+        out.warmWeight = w * w;
+        out.warmLocal.set(Math.max(-1.8, Math.min(1.8, lx * 0.45)), 1.48, Math.max(-1.8, Math.min(1.2, lz * 0.28)));
+      }
+      if (!lp.warm && w > out.coolWeight) {
+        out.coolWeight = w * w;
+        out.coolLocal.set(Math.max(-1.8, Math.min(1.8, lx * 0.45)), 1.48, Math.max(-1.8, Math.min(1.2, lz * 0.28)));
+      }
+    }
+    return out;
+  }
+
+  public update(
+    dt: number,
+    track: TrackGenerator,
+    currentS: number,
+    carX: number,
+    carY: number,
+    carZ: number,
+    carHeading: number,
+    speedMs: number,
+    inPuddle: boolean,
+    isDrifting: boolean,
+    surfaceTag: 'road' | 'shoulder' | 'offroad' = 'road',
+    brakeAmt = 0
+  ): void {
+    this.worldUniforms.uRippleTime.value += dt;
+    this.skyUniforms.uTime.value = this.worldUniforms.uRippleTime.value;
+    this.skyMesh.position.set(carX, carY, carZ);
+
+    const fwdX = -Math.sin(carHeading), fwdZ = -Math.cos(carHeading);
+    this.worldUniforms.uCarPosW.value.set(carX, carY, carZ);
+    this.worldUniforms.uCarFwdW.value.set(fwdX, 0, fwdZ);
+    this.worldUniforms.uShadowSweepPhase.value = currentS;
+
+    // Move crisp directional moonlight shadow frustum tightly with the car!
+    this.moonLight.position.set(carX - 18, carY + 30, carZ - 14);
+    this.moonLight.target.position.set(carX, carY, carZ - 8);
+    this.moonLight.target.updateMatrixWorld();
+
+    // Endless streaming radius driven directly by Render Distance setting (150m..800m)!
+    const chunksAhead = Math.max(3, Math.min(16, Math.ceil(this.renderDistance / CHUNK_LEN)));
+    const safeS = Math.max(0, currentS);
+    const curChunk = Math.floor(safeS / CHUNK_LEN);
+    track.ensureLength((curChunk + chunksAhead + 3) * CHUNK_LEN);
+
+    let dirty = false;
+    let builtThisFrame = 0;
+    const missingImmediate = !this.chunks.has(curChunk) || !this.chunks.has(curChunk + 1) || !this.chunks.has(curChunk + 2) || !this.chunks.has(curChunk + 3);
+    const isInitialSeed = this.chunks.size === 0 || missingImmediate;
+
+    for (let c = curChunk - 2; c <= curChunk + chunksAhead; c++) {
+      if (!this.chunks.has(c)) {
+        if (isInitialSeed || builtThisFrame < 2) {
+          this.chunks.set(c, this.buildChunk(track, c));
+          dirty = true;
+          builtThisFrame++;
+        }
+      }
+    }
+    for (const [idx, ch] of this.chunks) {
+      if (idx < curChunk - 3 || idx > curChunk + chunksAhead + 2) {
+        this.disposeChunk(ch);
+        this.chunks.delete(idx);
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      const obsBuf: RoadsideObstacle[] = [];
+      const lampBuf: LampPostSpec[] = [];
+      for (const ch of this.chunks.values()) {
+        for (let i = 0; i < ch.obstacles.length; i++) obsBuf.push(ch.obstacles[i]);
+        for (let i = 0; i < ch.lamps.length; i++) lampBuf.push(ch.lamps[i]);
+      }
+      track.obstacles = obsBuf;
+      this.activeLamps = lampBuf;
+    }
+
+    if (this.activeLamps.length > 0) {
+      this.sortedLampsBuf.length = 0;
+      for (let i = 0; i < this.activeLamps.length; i++) this.sortedLampsBuf.push(this.activeLamps[i]);
+      this.sortedLampsBuf.sort((a, b) => ((a.x - carX) ** 2 + (a.z - carZ) ** 2) - ((b.x - carX) ** 2 + (b.z - carZ) ** 2));
+
+      let nw: LampPostSpec | undefined;
+      let nc: LampPostSpec | undefined;
+      let bestShadowLamp: LampPostSpec | undefined;
+      let bestShadowD = Infinity;
+
+      const shCount = Math.min(MAX_SHADER_LAMPS, this.sortedLampsBuf.length);
+      this.worldUniforms.uLampCount.value = shCount;
+
+      for (let i = 0; i < this.sortedLampsBuf.length; i++) {
+        const lp = this.sortedLampsBuf[i];
+        if (!nw && lp.warm) nw = lp;
+        if (!nc && !lp.warm) nc = lp;
+        if (i < shCount) {
+          this.worldUniforms.uLampPos.value[i].set(lp.x, lp.y, lp.z);
+          this.worldUniforms.uLampCol.value[i].setHex(lp.warm ? 0xffae4e : 0xcce2fa);
+        }
+        // Pick closest streetlamp slightly behind or overhead so its shadow of the car sweeps FAST forward!
+        const relAlong = (lp.x - carX) * fwdX + (lp.z - carZ) * fwdZ;
+        if (relAlong < 6 && relAlong > -34) {
+          const d = Math.abs(relAlong + 6);
+          if (d < bestShadowD) { bestShadowD = d; bestShadowLamp = lp; }
+        }
+      }
+
+      if (bestShadowLamp && this.shadowsEnabled && this.shadowMode === 'dynamic') {
+        const dx = bestShadowLamp.x - carX;
+        const dy = Math.max(4.5, bestShadowLamp.y - carY);
+        const dz = bestShadowLamp.z - carZ;
+        const inv = 1 / Math.max(0.001, Math.hypot(dx, dy, dz));
+        this.lampShadowLight.position.set(carX + dx * inv * 13, carY + dy * inv * 13, carZ + dz * inv * 13);
+        this.lampShadowLight.target.position.set(carX, carY, carZ);
+        this.lampShadowLight.target.updateMatrixWorld();
+        this.lampShadowLight.color.setHex(bestShadowLamp.warm ? 0xffa638 : 0xd8ebff);
+        const dH = Math.hypot(dx, dz);
+        const fade = Math.max(0.2, 1 - dH / 34);
+        this.lampShadowLight.intensity = 1.65 * fade;
+      } else {
+        this.lampShadowLight.intensity = 0;
+      }
+
+      if (nw) this.precipUniforms.uWarmPos.value.set(nw.x, nw.y - 0.4, nw.z);
+      if (nc) this.precipUniforms.uCoolPos.value.set(nc.x, nc.y - 0.4, nc.z);
+      for (let i = 0; i < this.pooledLights.length; i++) {
+        const l = this.pooledLights[i];
+        if (i < this.maxLights && i < this.sortedLampsBuf.length) {
+          const lp = this.sortedLampsBuf[i];
+          l.position.set(lp.x, lp.y - 0.60, lp.z);
+          l.color.setHex(lp.warm ? 0xff9e2c : 0xd8ebff);
+          l.intensity = lp.warm ? 54.0 : 48.0;
+        } else l.intensity = 0;
+      }
+    }
+
+    this.rainFallTime += dt * 16.5;
+    this.precipUniforms.uTime.value = this.worldUniforms.uRippleTime.value;
+    this.precipUniforms.uRainFall.value = this.rainFallTime;
+    this.precipUniforms.uRainAdvect.value.set(carX, carY, carZ);
+    this.precipUniforms.uCarPos.value.set(carX, carY, carZ);
+    this.precipUniforms.uCarFwd.value.set(fwdX, 0, fwdZ);
+    this.precipUniforms.uCarVel.value.set(fwdX * speedMs, 0, fwdZ * speedMs);
+
+    this.skidCooldown -= dt;
+    const leaveTracks = isDrifting || inPuddle || this.weather === 'snow';
+    if (leaveTracks && speedMs > 5 && this.skidCooldown <= 0) {
+      this.skidCooldown = 0.042;
+      const rgtX = Math.cos(carHeading), rgtZ = -Math.sin(carHeading);
+      for (const side of [-0.835, 0.835]) {
+        this.tmpSkidDummy.position.set(carX - fwdX * 1.35 + rgtX * side, carY + 0.025, carZ - fwdZ * 1.35 + rgtZ * side);
+        this.tmpSkidDummy.rotation.set(0, carHeading, 0);
+        this.tmpSkidDummy.scale.set(1, 1, Math.min(2.2, 0.9 + speedMs * 0.05));
+        this.tmpSkidDummy.updateMatrix();
+        this.skidIM.setMatrixAt(this.skidHead, this.tmpSkidDummy.matrix);
+        this.skidHead = (this.skidHead + 1) % this.maxSkids;
+      }
+      this.skidIM.instanceMatrix.needsUpdate = true;
+    }
+
+    // Update zero-GC flying gravel, off-road soil & puddle water-spray particle pool!
+    this.updateDebrisParticles(dt, carX, carY, carZ, carHeading, speedMs, inPuddle, isDrifting, surfaceTag, brakeAmt);
+  }
+
+  private updateDebrisParticles(
+    dt: number,
+    carX: number,
+    carY: number,
+    carZ: number,
+    carHeading: number,
+    speedMs: number,
+    inPuddle: boolean,
+    isDrifting: boolean,
+    surfaceTag: 'road' | 'shoulder' | 'offroad',
+    brakeAmt: number
+  ): void {
+    const fwdX = -Math.sin(carHeading), fwdZ = -Math.cos(carHeading);
+    const rgtX = Math.cos(carHeading), rgtZ = -Math.sin(carHeading);
+
+    // Emission intensity scales realistically with surface type, speed, braking & slip!
+    const baseRate = surfaceTag === 'offroad' ? 115 : surfaceTag === 'shoulder' ? 82 : inPuddle ? 95 : 28;
+    const activity = Math.min(1.6, Math.max(0, (speedMs - 2.0) / 14.0) + (isDrifting ? 0.65 : 0) + (brakeAmt > 0.35 && speedMs > 6 ? 0.45 : 0));
+    this.debrisEmitAcc += dt * baseRate * activity;
+    let colorDirty = false;
+    while (this.debrisEmitAcc >= 1.0 && speedMs > 2.0) {
+      this.debrisEmitAcc -= 1.0;
+      const i = this.debrisHead;
+      this.debrisHead = (this.debrisHead + 1) % this.maxDebris;
+      const wheelIdx = Math.random() < 0.72 ? (Math.random() < 0.5 ? 2 : 3) : (Math.random() < 0.5 ? 0 : 1);
+      const sx = wheelIdx % 2 === 0 ? -0.82 : 0.82;
+      const sz = wheelIdx < 2 ? -1.28 : 1.32;
+      const px = carX + rgtX * sx + fwdX * sz + (Math.random() - 0.5) * 0.22;
+      const py = carY + 0.08 + Math.random() * 0.06;
+      const pz = carZ + rgtZ * sx + fwdZ * sz + (Math.random() - 0.5) * 0.22;
+
+      const kick = 2.6 + speedMs * 0.22 + Math.random() * 2.4;
+      const lift = surfaceTag === 'offroad' ? 1.8 + Math.random() * 2.6 : inPuddle ? 1.6 + Math.random() * 2.1 : 0.9 + Math.random() * 1.4;
+      const sideSpread = (Math.random() - 0.5) * (surfaceTag === 'offroad' ? 2.6 : 1.4);
+
+      this.debrisPos[i * 3] = px;
+      this.debrisPos[i * 3 + 1] = py;
+      this.debrisPos[i * 3 + 2] = pz;
+      this.debrisVel[i * 3] = -fwdX * kick + rgtX * sideSpread;
+      this.debrisVel[i * 3 + 1] = lift;
+      this.debrisVel[i * 3 + 2] = -fwdZ * kick + rgtZ * sideSpread;
+      this.debrisLife[i] = 0.28 + Math.random() * (surfaceTag === 'offroad' ? 0.52 : 0.34);
+
+      if (inPuddle) {
+        this.debrisScale[i] = 0.75 + Math.random() * 0.85;
+        this.tmpColor.setHex(Math.random() < 0.5 ? 0x62748a : 0x4b5c72);
+      } else if (surfaceTag === 'offroad') {
+        this.debrisScale[i] = 0.95 + Math.random() * 1.45;
+        this.tmpColor.setHex(Math.random() < 0.55 ? 0x4c3624 : 0x38281a);
+      } else if (surfaceTag === 'shoulder') {
+        this.debrisScale[i] = 0.70 + Math.random() * 0.95;
+        this.tmpColor.setHex(Math.random() < 0.5 ? 0x5c4c3b : 0x4a4a4c);
+      } else {
+        // Road crushed wet-granite gravel grit!
+        this.debrisScale[i] = 0.45 + Math.random() * 0.55;
+        this.tmpColor.setHex(Math.random() < 0.5 ? 0x4b4e54 : 0x2e3136);
+      }
+      this.debrisIM.setColorAt(i, this.tmpColor);
+      colorDirty = true;
+    }
+    if (colorDirty && this.debrisIM.instanceColor) {
+      this.debrisIM.instanceColor.needsUpdate = true;
+    }
+
+    let matDirty = false;
+    for (let i = 0; i < this.maxDebris; i++) {
+      if (this.debrisLife[i] <= 0) continue;
+      matDirty = true;
+      this.debrisLife[i] -= dt;
+      if (this.debrisLife[i] <= 0) {
+        this.tmpDummy.position.set(0, -100, 0);
+        this.tmpDummy.scale.setScalar(0);
+      } else {
+        this.debrisVel[i * 3 + 1] -= 9.8 * dt;
+        this.debrisPos[i * 3] += this.debrisVel[i * 3] * dt;
+        this.debrisPos[i * 3 + 1] += this.debrisVel[i * 3 + 1] * dt;
+        this.debrisPos[i * 3 + 2] += this.debrisVel[i * 3 + 2] * dt;
+        const fade = Math.min(1, this.debrisLife[i] * 3.8);
+        this.tmpDummy.position.set(this.debrisPos[i * 3], this.debrisPos[i * 3 + 1], this.debrisPos[i * 3 + 2]);
+        this.tmpDummy.rotation.set(this.debrisLife[i] * 9, this.debrisLife[i] * 6, 0);
+        this.tmpDummy.scale.setScalar(this.debrisScale[i] * fade);
+      }
+      this.tmpDummy.updateMatrix();
+      this.debrisIM.setMatrixAt(i, this.tmpDummy.matrix);
+    }
+    if (matDirty) this.debrisIM.instanceMatrix.needsUpdate = true;
+  }
+
+  public dispose(): void {
+    this.reset();
+    this.reflectionRT.dispose();
+    this.scene.remove(this.rainMesh);
+    this.scene.remove(this.snowMesh);
+    this.scene.remove(this.mistMesh);
+    this.scene.remove(this.skidIM);
+    this.scene.remove(this.debrisIM);
+    this.scene.remove(this.skyMesh);
+    this.scene.remove(this.lampShadowLight);
+    this.scene.remove(this.lampShadowLight.target);
+    for (const l of this.pooledLights) this.scene.remove(l);
+  }
+}
