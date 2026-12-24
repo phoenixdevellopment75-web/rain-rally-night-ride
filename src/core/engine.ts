@@ -1,5 +1,5 @@
 import { CameraController } from '../camera/cameraController';
-import { loadSettings, recordLeaderboardRun, saveSettings } from '../storage';
+import { loadSettings, recordLeaderboardRun, saveSettings, upsertPlayer } from '../storage';
 import {
   SPRINT_DISTANCE_M,
   type GameMode,
@@ -11,7 +11,6 @@ import {
 import { HudOverlay } from '../ui/hud';
 import { MenuSystem } from '../ui/menus';
 import { SportsCarModel } from '../vehicle/carModel';
-import { CockpitRig } from '../vehicle/cockpit';
 import { VehiclePhysics, type PhysicsState } from '../vehicle/physics';
 import { RainForestEnvironment } from '../world/environment';
 import { getTerrainHeightOffset, TrackGenerator } from '../world/track';
@@ -28,7 +27,6 @@ export class GameEngine {
   private audio: AudioEngine;
   private input: InputManager;
   private carModel: SportsCarModel;
-  private cockpit: CockpitRig;
   private physics: VehiclePhysics;
   private cameraCtrl: CameraController;
   private env: RainForestEnvironment;
@@ -54,7 +52,7 @@ export class GameEngine {
   private blinkerOn = false;
   private isNewRecord = false;
   private lastSavedRally = 0;
-  private mirrorFrame = 0;
+  private peakSpeedKmh = 0;
 
   private lastPhysState: PhysicsState;
   private prevPhysState: PhysicsState;
@@ -69,6 +67,14 @@ export class GameEngine {
     this.canvas = canvas;
     this.uiRoot = uiRoot;
     this.settings = loadSettings();
+    upsertPlayer({
+      name: this.settings.playerName,
+      country: this.settings.countryCode,
+      carColor: this.settings.tuning.carColor,
+      carFinish: this.settings.tuning.carFinish,
+      bestRallyMeters: this.settings.bestRallyMeters,
+      bestSprintMs: this.settings.bestSprintMs,
+    });
 
     // Auto-enable touch controls on touch devices first visit
     if (window.matchMedia('(pointer: coarse)').matches) {
@@ -94,9 +100,7 @@ export class GameEngine {
 
     this.carModel = new SportsCarModel();
     this.gameRenderer.scene.add(this.carModel.root);
-
-    this.cockpit = new CockpitRig(prof.mirrorSize);
-    this.gameRenderer.scene.add(this.cockpit.root);
+    this.gameRenderer.scene.add(this.carModel.headlightRig);
 
     this.cameraCtrl = new CameraController(
       this.gameRenderer.camera,
@@ -253,8 +257,10 @@ export class GameEngine {
     console.info('[+4°] Loaded Corvette Stingray:', diag);
 
     this.carModel.setLights(this.lightsOn, this.highBeams);
+    this.env.setHeadlightLevel(this.lightsOn, this.highBeams);
     this.applyWeather(this.settings.weather);
     this.carModel.applyTuning(this.settings.tuning);
+    this.carModel.setDynamicEnvMap(this.gameRenderer.getDynamicProbeTexture());
     this.syncVisibilityForCamera();
 
     // Seed initial road chunks immediately so menu background is atmospheric!
@@ -276,11 +282,8 @@ export class GameEngine {
   }
 
   private syncVisibilityForCamera(): void {
-    const showCockpit = this.phase === 'menu'
-      ? this.cameraCtrl.getMenuShotKind(this.totalTimeSec) === 'interior'
-      : this.cameraCtrl.mode === 'cockpit';
-    this.cockpit.setVisible(showCockpit);
-    this.carModel.setCockpitMode(showCockpit);
+    // Live build uses exterior cameras only (cockpit module archived in archive/cockpit/)
+    this.carModel.setCockpitMode(false);
   }
 
   public startMode(mode: GameMode): void {
@@ -289,6 +292,7 @@ export class GameEngine {
     this.elapsedRunMs = 0;
     this.isNewRecord = false;
     this.lastSavedRally = 0;
+    this.peakSpeedKmh = 0;
 
     this.track = new TrackGenerator(mode);
     this.env.reset();
@@ -298,8 +302,8 @@ export class GameEngine {
     this.copyPhysState(this.lastPhysState, this.renderPhysState);
     this.accumulator = 0;
 
-    // Start in crisp cockpit view unless user intentionally switched
-    this.cameraCtrl.mode = 'cockpit';
+    // Start in crisp Chase view (live cameras: Chase / Hood / Road / Orbit)
+    this.cameraCtrl.mode = 'chase';
     this.phase = 'playing';
     this.menus.openModal('none');
     this.menus.setShowMainMenu(false);
@@ -359,7 +363,16 @@ export class GameEngine {
         this.isNewRecord = true;
         saveSettings(this.settings);
       }
-      recordLeaderboardRun('rally', rounded, this.settings.playerName, this.settings.countryCode, this.track.seedStr);
+      recordLeaderboardRun(
+        'rally',
+        rounded,
+        this.settings.playerName,
+        this.settings.countryCode,
+        this.track.seedStr,
+        this.settings.tuning.carColor,
+        this.peakSpeedKmh,
+        rounded
+      );
     }
   }
 
@@ -422,7 +435,7 @@ export class GameEngine {
     this.env.setWeather(mode);
     this.carModel.setWeather(mode);
     this.carModel.setLights(this.lightsOn, this.highBeams);
-    this.cockpit.setWeather(mode);
+    this.env.setHeadlightLevel(this.lightsOn, this.highBeams);
     this.physics.setWeather(mode);
     if (mode !== 'rain') {
       this.lastPhysState.inPuddle = false;
@@ -440,6 +453,12 @@ export class GameEngine {
   private applySettings(s: StoredSettings): void {
     this.settings = s;
     saveSettings(s);
+    upsertPlayer({
+      name: s.playerName,
+      country: s.countryCode,
+      carColor: s.tuning.carColor,
+      carFinish: s.tuning.carFinish,
+    });
     this.gameRenderer.applySettings(s.graphics, s.weather);
     const prof = this.gameRenderer.getProfile();
     this.env.setQuality(
@@ -470,6 +489,7 @@ export class GameEngine {
     else if (!this.highBeams) { this.highBeams = true; }
     else { this.lightsOn = false; this.highBeams = false; }
     this.carModel.setLights(this.lightsOn, this.highBeams);
+    this.env.setHeadlightLevel(this.lightsOn, this.highBeams);
   }
 
   private toggleBlinker(target: 'left' | 'right' | 'hazard'): void {
@@ -496,16 +516,16 @@ export class GameEngine {
     const next = order[(order.indexOf(g.resPreset) + 1) % order.length];
     g.resPreset = next;
     if (next === '1080p') {
-      g.preset = 'high'; g.renderScale = 1.0; g.renderDistance = 420; g.roadReflectionScale = 0.5;
-      g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.92; g.rainCount = 3000;
-      g.bloomEnabled = true; g.lensDistortionEnabled = true; g.aa = '2x';
+      g.preset = 'high'; g.renderScale = 1.0; g.renderDistance = 440; g.roadReflectionScale = 0.5;
+      g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.94; g.rainCount = 2800;
+      g.bloomEnabled = true; g.lensDistortionEnabled = true; g.aa = '4x';
     } else if (next === '720p') {
       g.preset = 'medium'; g.renderScale = 0.85; g.renderDistance = 320; g.roadReflectionScale = 0.35;
-      g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.78; g.rainCount = 2200;
-      g.bloomEnabled = true; g.lensDistortionEnabled = true; g.aa = '2x';
+      g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.78; g.rainCount = 1900;
+      g.bloomEnabled = true; g.lensDistortionEnabled = false; g.aa = '2x';
     } else {
       g.preset = 'low'; g.renderScale = 0.75; g.renderDistance = 200; g.roadReflectionScale = 0;
-      g.nightShadowMode = 'ao'; g.foliageDensity = 0.50; g.rainCount = 1000;
+      g.nightShadowMode = 'ao'; g.foliageDensity = 0.50; g.rainCount = 950;
       g.bloomEnabled = false; g.lensDistortionEnabled = false; g.aa = 'off';
     }
     this.applySettings(this.settings);
@@ -583,6 +603,7 @@ export class GameEngine {
         steps++;
       }
 
+      if (this.lastPhysState.speedKmh > this.peakSpeedKmh) this.peakSpeedKmh = this.lastPhysState.speedKmh;
       if (this.mode === 'rally' && this.lastPhysState.distanceM > this.settings.bestRallyMeters) {
         this.isNewRecord = true;
       }
@@ -596,7 +617,16 @@ export class GameEngine {
           this.settings.bestSprintMs = this.elapsedRunMs;
           saveSettings(this.settings);
         }
-        recordLeaderboardRun('sprint', this.elapsedRunMs, this.settings.playerName, this.settings.countryCode, this.track.seedStr);
+        recordLeaderboardRun(
+          'sprint',
+          this.elapsedRunMs,
+          this.settings.playerName,
+          this.settings.countryCode,
+          this.track.seedStr,
+          this.settings.tuning.carColor,
+          this.peakSpeedKmh,
+          SPRINT_DISTANCE_M
+        );
         this.menus.openFinish('sprint', this.elapsedRunMs, SPRINT_DISTANCE_M, rec);
       }
 
@@ -621,6 +651,15 @@ export class GameEngine {
       this.blinkerOn = false;
     }
 
+    // On main menu (without Tune modal open), play the prerecorded cinematic showcase video
+    // and SKIP heavy live 3D rendering, mirrors, and planar reflections (near-0% GPU load!)
+    const isShowcaseCapture = window.location.search.includes('showcase=1');
+    const menuVideoMode = !isShowcaseCapture && this.phase === 'menu' && this.menus.getActiveModal() !== 'settings';
+    this.menus.setMenuVideoVisible(menuVideoMode);
+    if (menuVideoMode) {
+      return;
+    }
+
     // Update road chunks FIRST using REAL track arc-length `st.currentS` (never drifts behind!)
     this.env.update(
       rawDt,
@@ -637,37 +676,16 @@ export class GameEngine {
       this.phase === 'playing' ? inputState.brake : 0
     );
 
-    // Passing overhead streetlamp sweep vectors for dynamic cockpit light/shadow sweeps!
-    const lampSweep = this.env.getLampSweepSample(st.x, st.y, st.z, st.heading);
-
-    // Update vehicle visual rig & cockpit rig using smoothly interpolated state!
+    // Update vehicle visual rig using smoothly interpolated state!
     this.carModel.sync(st, inputState.brake > 0.1 || inputState.handbrake > 0.1, st.gear === -1, this.lightsOn, this.blinker, this.blinkerOn, rawDt);
-    this.cockpit.update(
-      rawDt,
-      this.totalTimeSec,
-      st,
-      this.wipersOn,
-      this.lightsOn,
-      this.highBeams,
-      this.blinker,
-      this.blinkerOn,
-      stereo.trackName,
-      stereo.playing,
-      lampSweep,
-      this.phase === 'playing' ? inputState.throttle : 0,
-      this.phase === 'playing' ? inputState.brake : 0
-    );
 
-    // Camera update + auto-sync interior/exterior rig during homepage cinematic reel
+    // Camera update
     this.cameraCtrl.update(rawDt, this.totalTimeSec, st, inputState, this.phase === 'menu', (cx, cz) => {
       const p = this.track.project(cx, cz, st.currentS);
       const absL = Math.abs(p.lateral);
       if (absL <= 4.35) return p.sample.y;
       return p.sample.y + getTerrainHeightOffset(p.sample.s, absL, p.lateral >= 0 ? 1 : -1);
     });
-    if (this.phase === 'menu') {
-      this.syncVisibilityForCamera();
-    }
 
     // Audio update
     this.audio.update({
@@ -679,28 +697,18 @@ export class GameEngine {
       isDrifting: st.isDrifting,
       driftAngleDeg: st.driftAngleDeg,
       inPuddle: st.inPuddle,
-      inCockpit: this.cameraCtrl.mode === 'cockpit' || this.phase === 'menu',
-      wiperPhase: this.cockpit.wiperPhase,
+      inCockpit: false,
+      wiperPhase: 0,
       wipersOn: this.wipersOn,
       weather: this.settings.weather,
       paused: this.phase !== 'playing',
     });
 
-    // Round-robin single mirror update every 3rd frame (hides high-poly car body to save ~979k tris!)
-    this.mirrorFrame++;
-    const mirrorNeeded = this.phase === 'menu'
-      ? this.cameraCtrl.getMenuShotKind(this.totalTimeSec) === 'interior'
-      : this.cameraCtrl.mode === 'cockpit';
-    if (mirrorNeeded && this.mirrorFrame % 3 === 0) {
-      this.env.setAllChunksVisible(true);
-      const prevCarVis = this.carModel.root.visible;
-      this.carModel.root.visible = false;
-      this.cockpit.renderMirrors(this.gameRenderer.renderer, this.gameRenderer.scene, st);
-      this.carModel.root.visible = prevCarVis;
-    }
-
     // Strict forward-only chunk culling so GPU only shades what is ahead of the camera
     this.env.cullChunksForCamera(this.gameRenderer.camera);
+
+    // Live real-time CubeCamera reflection probe (1 face every 2nd frame -> passing streetlights & wet sky on paint!)
+    this.gameRenderer.updateEnvironmentProbe(st.x, st.y, st.z, this.carModel.root);
 
     // Live localized wet-puddle planar reflection pass (hides hero car so 0.35x pass is blazing fast!)
     this.env.renderRoadReflection(this.gameRenderer.renderer, this.gameRenderer.camera, st.y, this.carModel.root);
@@ -710,7 +718,7 @@ export class GameEngine {
       st.speedKmh,
       st.steerAngle,
       rawDt,
-      this.cameraCtrl.mode === 'cockpit' && this.phase === 'playing' ? 2.4 : this.phase === 'playing' ? 5.6 : 0
+      this.phase === 'playing' ? (this.cameraCtrl.mode === 'road' ? 6.8 : 5.4) : 0
     );
 
     // Update live FPS readout inside settings modal if open
@@ -777,7 +785,6 @@ export class GameEngine {
     this.audio.dispose();
     this.physics.dispose();
     this.env.dispose();
-    this.cockpit.dispose();
     this.gameRenderer.dispose();
   }
 }

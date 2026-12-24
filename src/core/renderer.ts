@@ -75,46 +75,61 @@ const AssettoLinearPostShader = {
       vec2 radial = dUv - vec2(0.5, 0.46);
       float rLen = length(radial);
 
-      // Subtle optical lens radial Chromatic Aberration (center stays razor-sharp)
-      vec2 caOff = radial * (uChromaStrength * smoothstep(0.16, 0.80, rLen));
+      // Subtle optical lens radial Chromatic Aberration (center stays razor-sharp, delicate natural fringe at edges)
+      vec2 caOff = radial * (uChromaStrength * smoothstep(0.14, 0.78, rLen));
       vec3 col;
       col.r = texture2D(tDiffuse, clamp(dUv + caOff, 0.001, 0.999)).r;
       col.g = texture2D(tDiffuse, dUv).g;
       col.b = texture2D(tDiffuse, clamp(dUv - caOff, 0.001, 0.999)).b;
 
-      // True camera-reprojection perspective velocity motion blur (Assetto Corsa CSP ExtraFX style!)
-      // Trees, light poles & gravel streak cleanly along real 3D camera motion while cockpit/car stays RAZOR-SHARP!
-      float centerZ = texture2D(tDepth, dUv).x;
+      // Subtle optical Depth of Field (DoF): softens ONLY far distant fog/treeline (>68m) — road, car & gauges razor-sharp!
       float cdCenter = linearDepth(dUv);
+      float farDof = smoothstep(68.0, 195.0, cdCenter);
+      if (farDof > 0.02) {
+        vec2 dofPx = (1.6 * farDof) / max(vec2(1.0), uResolution);
+        vec3 dofAcc = col * 0.44;
+        dofAcc += texture2D(tDiffuse, clamp(dUv + vec2(dofPx.x, 0.0), 0.001, 0.999)).rgb * 0.14;
+        dofAcc += texture2D(tDiffuse, clamp(dUv - vec2(dofPx.x, 0.0), 0.001, 0.999)).rgb * 0.14;
+        dofAcc += texture2D(tDiffuse, clamp(dUv + vec2(0.0, dofPx.y), 0.001, 0.999)).rgb * 0.14;
+        dofAcc += texture2D(tDiffuse, clamp(dUv - vec2(0.0, dofPx.y), 0.001, 0.999)).rgb * 0.14;
+        col = mix(col, dofAcc, farDof * 0.65);
+      }
+
+      // Photographic 12-tap interleaved-gradient-dithered centered shutter motion blur:
+      // Real 3D camera-velocity reprojection + subtle peripheral radial streak, ZERO ghosting/banding!
+      float centerZ = texture2D(tDepth, dUv).x;
       vec2 velUv = vec2(0.0);
-      if (uMotionBlurAmt > 0.01 && centerZ < 0.99999) {
+      if (uMotionBlurAmt > 0.005 && centerZ < 0.99999) {
         vec4 clipPos = vec4(dUv * 2.0 - 1.0, centerZ * 2.0 - 1.0, 1.0);
         vec4 worldPos = uInvViewProj * clipPos;
         worldPos /= max(0.0001, worldPos.w);
         vec4 prevClip = uPrevViewProj * worldPos;
         vec2 prevUv = (prevClip.xy / max(0.0001, prevClip.w)) * 0.5 + 0.5;
-        velUv = (dUv - prevUv) * uMotionBlurAmt;
-        // Blend delicate steering-yaw / speed cue only outside protected hero depth
-        float protect = uProtectDepth > 0.1 ? smoothstep(uProtectDepth, uProtectDepth + 2.8, cdCenter) : 1.0;
-        velUv = (velUv + radial * (uBlurStrength * 0.45 * smoothstep(0.18, 0.78, rLen)) + vec2(uSteerBlur * 0.55, 0.0)) * protect;
+        vec2 camVel = (dUv - prevUv) * uMotionBlurAmt;
+        // Perceptual peripheral focus weighting: vanishing center stays razor sharp, edges streak naturally!
+        float edgeMask = smoothstep(0.14, 0.72, rLen);
+        float protect = uProtectDepth > 0.1 ? smoothstep(uProtectDepth, uProtectDepth + 2.4, cdCenter) : 1.0;
+        velUv = (camVel * (0.55 + edgeMask * 0.75) + radial * (uBlurStrength * edgeMask) + vec2(uSteerBlur * 0.85, 0.0)) * protect;
         float vLen = length(velUv);
-        if (vLen > 0.042) velUv *= 0.042 / vLen;
+        if (vLen > 0.056) velUv *= 0.056 / vLen;
       }
-      if (length(velUv) > 0.00045) {
-        vec3 acc = col * 0.22;
-        float ws = 0.22;
-        for (int i = 1; i <= 7; i++) {
-          float t = float(i) / 7.0;
-          float w = (1.0 - t * 0.48) * 0.16;
-          vec2 sUv = clamp(dUv - velUv * t, 0.001, 0.999);
+      if (length(velUv) > 0.0004) {
+        // Interleaved gradient noise breaks discrete tap stepping into smooth optical film streaks!
+        float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+        vec3 acc = vec3(0.0);
+        float ws = 0.0;
+        for (int i = 0; i < 12; i++) {
+          float t = ((float(i) + 0.5 + jitter * 0.85) / 12.0) - 0.5;
+          float w = 1.0 - abs(t) * 0.85;
+          vec2 sUv = clamp(dUv + velUv * t, 0.001, 0.999);
           vec3 sCol;
-          sCol.r = texture2D(tDiffuse, clamp(sUv + caOff * 0.35, 0.001, 0.999)).r;
+          sCol.r = texture2D(tDiffuse, clamp(sUv + caOff * 0.30, 0.001, 0.999)).r;
           sCol.g = texture2D(tDiffuse, sUv).g;
-          sCol.b = texture2D(tDiffuse, clamp(sUv - caOff * 0.35, 0.001, 0.999)).b;
+          sCol.b = texture2D(tDiffuse, clamp(sUv - caOff * 0.30, 0.001, 0.999)).b;
           acc += sCol * w;
           ws += w;
         }
-        col = acc / ws;
+        col = acc / max(0.0001, ws);
       }
 
       // Depth-aware contact Ambient Occlusion + soft multi-bounce indirect GI approximation
@@ -163,10 +178,10 @@ const AssettoFilmFinishShader = {
   uniforms: {
     tDiffuse: { value: null },
     uTime: { value: 0 },
-    uGrainStrength: { value: 0.022 },
+    uGrainStrength: { value: 0.012 },
     uContrast: { value: 1.04 },
     uSaturation: { value: 0.96 },
-    uVignette: { value: 0.20 },
+    uVignette: { value: 0.075 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -199,7 +214,7 @@ const AssettoFilmFinishShader = {
 
       // Subtle cool-shadow / warm-highlight midnight film balance
       float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-      col += mix(vec3(-0.004, 0.002, 0.010), vec3(0.010, 0.005, -0.004), smoothstep(0.18, 0.80, luma)) * 0.55;
+      col += mix(vec3(-0.003, 0.003, 0.009), vec3(0.009, 0.004, -0.003), smoothstep(0.20, 0.82, luma)) * 0.50;
       col = mix(vec3(luma), col, uSaturation);
 
       // Authentic 35mm sensor film grain in perceptual sRGB space (fine organic micro-texture, NOT harsh static snow!)
@@ -246,8 +261,8 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     smaaEnabled: false,
     motionBlurEnabled: false,
     maxLights: 3,
-    rainCount: 1000,
-    treeDensity: 0.55,
+    rainCount: 950,
+    treeDensity: 0.50,
     mirrorSize: 128,
     roadReflectionScale: 0.0,
     maxDpr: 1.0,
@@ -256,12 +271,12 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     shadowMapSize: 1024,
     shadowsEnabled: true,
     bloomEnabled: true,
-    bloomStrength: 0.16,
+    bloomStrength: 0.13,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
     maxLights: 6,
-    rainCount: 2200,
+    rainCount: 1900,
     treeDensity: 0.78,
     mirrorSize: 160,
     roadReflectionScale: 0.35,
@@ -271,13 +286,13 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     shadowMapSize: 1024,
     shadowsEnabled: true,
     bloomEnabled: true,
-    bloomStrength: 0.20,
+    bloomStrength: 0.17,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
     maxLights: 6,
-    rainCount: 3000,
-    treeDensity: 0.92,
+    rainCount: 2800,
+    treeDensity: 0.94,
     mirrorSize: 224,
     roadReflectionScale: 0.50,
     maxDpr: 1.5,
@@ -286,12 +301,12 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     shadowMapSize: 2048,
     shadowsEnabled: true,
     bloomEnabled: true,
-    bloomStrength: 0.24,
+    bloomStrength: 0.20,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
     maxLights: 6,
-    rainCount: 3800,
+    rainCount: 3600,
     treeDensity: 1.0,
     mirrorSize: 256,
     roadReflectionScale: 0.50,
@@ -315,6 +330,10 @@ export class GameRenderer {
   private blurSmooth = 0;
   private steerBlurSmooth = 0;
   private elapsedSec = 0;
+  private probeRT: THREE.WebGLCubeRenderTarget;
+  private probeCam: THREE.CubeCamera;
+  private probeFace = 0;
+  private probeTick = 0;
   private readonly prevViewProj = new THREE.Matrix4();
   private readonly currViewProj = new THREE.Matrix4();
   private readonly invViewProj = new THREE.Matrix4();
@@ -347,77 +366,154 @@ export class GameRenderer {
     this.depthTex.type = THREE.UnsignedIntType;
 
     this.buildProceduralNightPMREM();
+    // Lightweight real-time environment reflection probe (128x128 HalfFloat CubeCamera, updates 1 face round-robin!)
+    this.probeRT = new THREE.WebGLCubeRenderTarget(128, {
+      type: THREE.HalfFloatType,
+      generateMipmaps: true,
+      minFilter: THREE.LinearMipmapLinearFilter,
+      magFilter: THREE.LinearFilter,
+    });
+    this.probeCam = new THREE.CubeCamera(0.35, 220, this.probeRT);
     this.setupComposer();
     this.resize(window.innerWidth, window.innerHeight);
+
+    // Recover procedural canvas textures & PMREM cleanly if the OS/GPU ever resets the WebGL context
+    canvas.addEventListener('webglcontextrestored', () => {
+      this.buildProceduralNightPMREM();
+      this.scene.traverse((obj) => {
+        const mats = (obj as THREE.Mesh).material;
+        if (!mats) return;
+        const arr = Array.isArray(mats) ? mats : [mats];
+        for (const m of arr) {
+          const std = m as THREE.MeshStandardMaterial;
+          if (std.map) std.map.needsUpdate = true;
+          if (std.normalMap) std.normalMap.needsUpdate = true;
+          if (std.roughnessMap) std.roughnessMap.needsUpdate = true;
+          if (std.metalnessMap) std.metalnessMap.needsUpdate = true;
+          if (std.emissiveMap) std.emissiveMap.needsUpdate = true;
+          if (std.alphaMap) std.alphaMap.needsUpdate = true;
+          m.needsUpdate = true;
+        }
+      });
+    });
   }
 
   /**
-   * Physically grounded blue-hour / moonlit overcast forest PMREM sky dome.
-   * ZERO artificial floating studio neon strips — gives smooth natural reflections on clearcoat paint
-   * while matte plastics, tires, leather, and Alcantara stay grounded and non-shiny!
+   * True procedural HDRI Equirectangular sky map (16-bit HalfFloatType -> PMREM)
+   * combining starry twilight dome, glowing silver-blue horizon haze, soft overcast cloud deck,
+   * conifer treeline horizon band, and moon halo + warm/cool sodium highway light lobes!
    */
   private buildProceduralNightPMREM(): void {
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     pmrem.compileEquirectangularShader();
 
-    const envScene = new THREE.Scene();
-    envScene.background = new THREE.Color(0x141e2c);
+    const w = 256, h = 128;
+    const data = new Uint16Array(w * h * 4);
+    const toH = THREE.DataUtils.toHalfFloat;
+    const oneH = toH(1.0);
+    const moonDirX = -0.55, moonDirY = 0.72, moonDirZ = -0.42;
+    const mLen = Math.hypot(moonDirX, moonDirY, moonDirZ);
+    const mx = moonDirX / mLen, my = moonDirY / mLen, mz = moonDirZ / mLen;
 
-    const skyGeo = new THREE.SphereGeometry(28, 40, 24);
-    const skyMat = new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      vertexShader: /* glsl */ `
-        varying vec3 vDir;
-        void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
-      `,
-      fragmentShader: /* glsl */ `
-        varying vec3 vDir;
-        void main() {
-          float y = vDir.y;
-          // Ground dark mossy forest bounce below horizon (eliminates underside glowing rims!)
-          vec3 groundCol = vec3(0.028, 0.034, 0.042);
-          float h = clamp(y, 0.0, 1.0);
-          // Cool twilight overcast sky gradient fading smoothly into slate horizon mist
-          vec3 horizonCol = vec3(0.16, 0.22, 0.31);
-          vec3 zenithCol = vec3(0.045, 0.075, 0.13);
-          vec3 sky = mix(horizonCol, zenithCol, pow(h, 0.55));
-          // Dark conifer treeline silhouette ringing the lower sky band so reflections look grounded in a forest!
-          float treeLine = 0.08 + 0.055 * sin(atan(vDir.z, vDir.x) * 9.0) + 0.03 * cos(atan(vDir.z, vDir.x) * 23.0);
-          float forestMask = smoothstep(treeLine + 0.07, treeLine - 0.02, y) * step(-0.08, y);
-          sky = mix(sky, vec3(0.032, 0.042, 0.050), forestMask * 0.85);
-          // Broad soft moonlight glow behind overcast clouds (high upper-left, realistic angular size)
-          vec3 moonDir = normalize(vec3(-0.55, 0.72, -0.42));
-          float md = max(dot(vDir, moonDir), 0.0);
-          sky += vec3(0.45, 0.56, 0.74) * (pow(md, 6.0) * 0.28 + pow(md, 36.0) * 0.55);
-          vec3 col = mix(groundCol, sky, smoothstep(-0.10, 0.03, y));
-          gl_FragColor = vec4(col, 1.0);
+    for (let y = 0; y < h; y++) {
+      const v = (y + 0.5) / h;
+      const theta = (1 - v) * Math.PI; // 0 = zenith (+Y), PI = nadir (-Y)
+      const sinT = Math.sin(theta);
+      const dy = Math.cos(theta);
+      for (let x = 0; x < w; x++) {
+        const u = (x + 0.5) / w;
+        const phi = u * Math.PI * 2;
+        const dx = Math.cos(phi) * sinT;
+        const dz = Math.sin(phi) * sinT;
+
+        let r = 0.032, g = 0.038, b = 0.048; // dark wet forest bounce below horizon
+        if (dy > -0.08) {
+          const hy = Math.max(0, dy);
+          const grad = Math.pow(hy, 0.52);
+          // Cool twilight indigo-slate horizon -> crisp midnight zenith
+          let sr = 0.19 * (1 - grad) + 0.035 * grad;
+          let sg = 0.25 * (1 - grad) + 0.068 * grad;
+          let sb = 0.35 * (1 - grad) + 0.135 * grad;
+
+          // Soft procedural high-altitude overcast cloud streaks catching moonlight
+          const cloud = Math.sin(dx * 5.2 + dz * 4.1) * Math.cos(dz * 6.8 - dx * 3.3) * 0.5 + 0.5;
+          const cBoost = Math.pow(cloud, 2.2) * Math.pow(hy, 0.4) * (1 - hy * 0.55) * 0.16;
+          sr += cBoost * 0.72; sg += cBoost * 0.84; sb += cBoost * 1.0;
+
+          // Distant conifer forest treeline silhouette ringing horizon
+          const treeH = 0.075 + 0.05 * Math.sin(phi * 9.0) + 0.025 * Math.cos(phi * 23.0);
+          if (dy < treeH + 0.06) {
+            const fm = Math.max(0, Math.min(1, (treeH + 0.06 - dy) / 0.08));
+            sr = sr * (1 - fm * 0.86) + 0.028 * (fm * 0.86);
+            sg = sg * (1 - fm * 0.86) + 0.038 * (fm * 0.86);
+            sb = sb * (1 - fm * 0.86) + 0.046 * (fm * 0.86);
+          }
+
+          // True HDR moonlight corona (> 1.0 energy for crisp wet-road & clearcoat speculars!)
+          const md = Math.max(0, dx * mx + dy * my + dz * mz);
+          const halo = Math.pow(md, 6.0) * 0.32 + Math.pow(md, 48.0) * 1.85;
+          sr += halo * 0.78; sg += halo * 0.90; sb += halo * 1.12;
+
+          // Subtle highway warm-sodium & cool-LED horizon bounce lobes
+          const lobeWarm = Math.pow(Math.max(0, Math.cos(phi - 0.65)), 16.0) * Math.exp(-Math.pow((dy - 0.14) / 0.10, 2.0));
+          const lobeCool = Math.pow(Math.max(0, Math.cos(phi + 1.85)), 18.0) * Math.exp(-Math.pow((dy - 0.14) / 0.10, 2.0));
+          sr += lobeWarm * 1.15 + lobeCool * 0.55;
+          sg += lobeWarm * 0.72 + lobeCool * 0.72;
+          sb += lobeWarm * 0.30 + lobeCool * 0.95;
+
+          const mixH = Math.max(0, Math.min(1, (dy + 0.08) / 0.11));
+          r = r * (1 - mixH) + sr * mixH;
+          g = g * (1 - mixH) + sg * mixH;
+          b = b * (1 - mixH) + sb * mixH;
         }
-      `,
-    });
-    envScene.add(new THREE.Mesh(skyGeo, skyMat));
 
-    // Soft small distant diffused sodium-lamp atmospheric pools matching actual highway spacing (NO huge glowing boards!)
-    const bulbGeo = new THREE.SphereGeometry(0.9, 10, 8);
-    const warmMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.95, 0.64, 0.32) });
-    const coolMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.75, 0.86, 1.0) });
-    for (let i = 0; i < 4; i++) {
-      const ang = 0.35 + (i / 4) * Math.PI * 2;
-      const orb = new THREE.Mesh(bulbGeo, i % 3 === 1 ? coolMat : warmMat);
-      orb.position.set(Math.cos(ang) * 18, 4.8, Math.sin(ang) * 18);
-      envScene.add(orb);
+        const o = (y * w + x) * 4;
+        data[o] = toH(r);
+        data[o + 1] = toH(g);
+        data[o + 2] = toH(b);
+        data[o + 3] = oneH;
+      }
+    }
+    const hdriTex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.HalfFloatType);
+    hdriTex.mapping = THREE.EquirectangularReflectionMapping;
+    hdriTex.colorSpace = THREE.LinearSRGBColorSpace;
+    hdriTex.needsUpdate = true;
+
+    const rt = pmrem.fromEquirectangular(hdriTex);
+    this.scene.environment = rt.texture;
+    hdriTex.dispose();
+    pmrem.dispose();
+  }
+
+  public getDynamicProbeTexture(): THREE.CubeTexture {
+    return this.probeRT.texture;
+  }
+
+  /**
+   * Lightweight real-time reflection probe update (renders 1 cube face every 2nd frame round-robin!)
+   * so passing streetlights, glowing taillights & wet sky reflect LIVE across car paint & chrome trims.
+   */
+  public updateEnvironmentProbe(x: number, y: number, z: number, hideA?: THREE.Object3D, hideB?: THREE.Object3D): void {
+    if (++this.probeTick % 2 !== 0) return;
+    if (this.profile.roadReflectionScale <= 0) return;
+    const prevTarget = this.renderer.getRenderTarget();
+    const prevA = hideA ? hideA.visible : false;
+    const prevB = hideB ? hideB.visible : false;
+    if (hideA) hideA.visible = false;
+    if (hideB) hideB.visible = false;
+
+    this.probeCam.position.set(x, y + 1.05, z);
+    const faceCam = this.probeCam.children[this.probeFace] as THREE.PerspectiveCamera | undefined;
+    if (faceCam) {
+      this.probeCam.updateMatrixWorld(true);
+      this.renderer.setRenderTarget(this.probeRT, this.probeFace);
+      this.renderer.render(this.scene, faceCam);
+      this.probeFace = (this.probeFace + 1) % 6;
     }
 
-    const rt = pmrem.fromScene(envScene, 0.035);
-    this.scene.environment = rt.texture;
-
-    envScene.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        obj.geometry.dispose();
-        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-        else obj.material.dispose();
-      }
-    });
-    pmrem.dispose();
+    if (hideA) hideA.visible = prevA;
+    if (hideB) hideB.visible = prevB;
+    this.renderer.setRenderTarget(prevTarget);
   }
 
   private setupComposer(): void {
@@ -444,8 +540,8 @@ export class GameRenderer {
     const bloomPass = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
       this.settings.bloomEnabled ? this.profile.bloomStrength : 0,
-      0.32,
-      1.68
+      0.30,
+      1.78
     );
     bloomPass.enabled = this.settings.bloomEnabled;
     composer.addPass(bloomPass);
@@ -454,8 +550,9 @@ export class GameRenderer {
     gradePass.uniforms.tDepth.value = this.depthTex;
     gradePass.uniforms.uNear.value = this.camera.near;
     gradePass.uniforms.uFar.value = this.camera.far;
-    gradePass.uniforms.uAoStrength.value = this.profile.aoEnabled ? 0.28 : 0;
-    gradePass.uniforms.uGiStrength.value = this.profile.aoEnabled ? 0.14 : 0;
+    gradePass.uniforms.uBarrel.value = this.settings.lensDistortionEnabled ? 0.004 : 0.0;
+    gradePass.uniforms.uAoStrength.value = this.profile.aoEnabled ? 0.24 : 0;
+    gradePass.uniforms.uGiStrength.value = this.profile.aoEnabled ? 0.10 : 0;
     const origGradeRender = gradePass.render.bind(gradePass);
     gradePass.render = (r, writeBuf, readBuf, dt, maskActive) => {
       if (readBuf.depthTexture) {
@@ -495,8 +592,8 @@ export class GameRenderer {
       this.renderer.toneMappingExposure = 1.06;
       if (this.filmPass) {
         this.filmPass.uniforms.uContrast.value = 1.02;
-        this.filmPass.uniforms.uSaturation.value = 0.84;
-        this.filmPass.uniforms.uGrainStrength.value = 0.022;
+        this.filmPass.uniforms.uSaturation.value = 0.86;
+        this.filmPass.uniforms.uGrainStrength.value = 0.013;
       }
     } else if (mode === 'snow') {
       // Crisp silver-blue Nordic winter twilight mist
@@ -505,9 +602,9 @@ export class GameRenderer {
       fog.density = 0.0108;
       this.renderer.toneMappingExposure = 0.96;
       if (this.filmPass) {
-        this.filmPass.uniforms.uContrast.value = 1.05;
-        this.filmPass.uniforms.uSaturation.value = 0.88;
-        this.filmPass.uniforms.uGrainStrength.value = 0.020;
+        this.filmPass.uniforms.uContrast.value = 1.04;
+        this.filmPass.uniforms.uSaturation.value = 0.90;
+        this.filmPass.uniforms.uGrainStrength.value = 0.012;
       }
     } else if (mode === 'clear') {
       // Clear starry blue-hour night with layered distant forest depth
@@ -516,21 +613,21 @@ export class GameRenderer {
       fog.density = 0.0056;
       this.renderer.toneMappingExposure = 1.10;
       if (this.filmPass) {
-        this.filmPass.uniforms.uContrast.value = 1.05;
+        this.filmPass.uniforms.uContrast.value = 1.04;
         this.filmPass.uniforms.uSaturation.value = 0.98;
-        this.filmPass.uniforms.uGrainStrength.value = 0.017;
+        this.filmPass.uniforms.uGrainStrength.value = 0.010;
       }
     } else {
-      // Deep midnight rainy night (AC RainFX contrast: #020408 dark void broken by sharp amber/white lamps!)
-      this.scene.background = new THREE.Color(0x04070d);
-      fog.color.setHex(0x04070d);
+      // Cool subdued slate-midnight forest atmosphere — distant pines fade naturally into mist without black void!
+      this.scene.background = new THREE.Color(0x09121e);
+      fog.color.setHex(0x09121e);
       const distScale = 320 / Math.max(150, Math.min(800, this.settings.renderDistance));
-      fog.density = 0.0102 * distScale;
-      this.renderer.toneMappingExposure = 1.06;
+      fog.density = 0.0088 * distScale;
+      this.renderer.toneMappingExposure = 1.07;
       if (this.filmPass) {
-        this.filmPass.uniforms.uContrast.value = 1.08;
+        this.filmPass.uniforms.uContrast.value = 1.05;
         this.filmPass.uniforms.uSaturation.value = 0.96;
-        this.filmPass.uniforms.uGrainStrength.value = 0.019;
+        this.filmPass.uniforms.uGrainStrength.value = 0.012;
       }
     }
   }
@@ -542,17 +639,18 @@ export class GameRenderer {
     this.camera.far = Math.max(220, settings.renderDistance + 80);
     this.camera.updateProjectionMatrix();
     if (this.bloomPass) {
-      this.bloomPass.enabled = settings.bloomEnabled;
+      this.bloomPass.enabled = settings.bloomEnabled && this.profile.bloomEnabled;
       this.bloomPass.strength = this.profile.bloomStrength;
     }
     if (this.gradePass) {
+      this.gradePass.enabled = this.profile.aoEnabled || this.profile.motionBlurEnabled || settings.lensDistortionEnabled;
       this.gradePass.uniforms.uFar.value = this.camera.far;
-      this.gradePass.uniforms.uBarrel.value = settings.lensDistortionEnabled ? 0.008 : 0.0;
-      this.gradePass.uniforms.uAoStrength.value = this.profile.aoEnabled ? 0.28 : 0;
-      this.gradePass.uniforms.uGiStrength.value = this.profile.aoEnabled ? 0.14 : 0;
+      this.gradePass.uniforms.uBarrel.value = settings.lensDistortionEnabled ? 0.004 : 0.0;
+      this.gradePass.uniforms.uAoStrength.value = this.profile.aoEnabled ? 0.24 : 0;
+      this.gradePass.uniforms.uGiStrength.value = this.profile.aoEnabled ? 0.10 : 0;
     }
     if (this.smaaPass) {
-      this.smaaPass.enabled = settings.aa !== 'off';
+      this.smaaPass.enabled = this.profile.smaaEnabled && settings.aa !== 'off';
     }
     this.setWeather(weather);
     this.resize(window.innerWidth, window.innerHeight);
@@ -598,20 +696,20 @@ export class GameRenderer {
     }
 
     if (this.gradePass) {
-      const spdT = Math.max(0, Math.min(1, (speedKmh - 18) / 170));
+      const spdT = Math.max(0, Math.min(1, (speedKmh - 22) / 168));
       const mbOn = this.profile.motionBlurEnabled && protectDepth > 0;
-      const targetBlur = mbOn ? spdT * 0.044 : 0;
-      const targetSteer = mbOn ? steerAngle * spdT * 0.010 : 0;
-      this.blurSmooth += (targetBlur - this.blurSmooth) * 0.18;
-      this.steerBlurSmooth += (targetSteer - this.steerBlurSmooth) * 0.20;
+      const targetBlur = mbOn ? spdT * spdT * 0.036 : 0;
+      const targetSteer = mbOn ? steerAngle * spdT * 0.011 : 0;
+      this.blurSmooth += (targetBlur - this.blurSmooth) * 0.20;
+      this.steerBlurSmooth += (targetSteer - this.steerBlurSmooth) * 0.22;
       this.gradePass.uniforms.uBlurStrength.value = this.blurSmooth;
       this.gradePass.uniforms.uSteerBlur.value = this.steerBlurSmooth;
       this.gradePass.uniforms.uPrevViewProj.value.copy(this.prevViewProj);
       this.gradePass.uniforms.uInvViewProj.value.copy(this.invViewProj);
       this.gradePass.uniforms.uProtectDepth.value = protectDepth;
-      this.gradePass.uniforms.uMotionBlurAmt.value = mbOn ? Math.min(0.68, 0.22 + spdT * 0.46) : 0;
-      // Subtle optical chromatic aberration rises delicately with speed
-      this.gradePass.uniforms.uChromaStrength.value = 0.0014 + spdT * 0.0018;
+      this.gradePass.uniforms.uMotionBlurAmt.value = mbOn ? spdT * 0.78 : 0;
+      // Subtle optical radial chromatic aberration always present (delicate realistic lens character)
+      this.gradePass.uniforms.uChromaStrength.value = (this.settings.lensDistortionEnabled ? 0.00065 : 0.00048) + spdT * 0.00042;
     }
     if (this.filmPass) {
       this.filmPass.uniforms.uTime.value = this.elapsedSec;

@@ -21,7 +21,7 @@ export interface RoadsideObstacle {
   y: number;
   z: number;
   radius: number;
-  kind: 'tree' | 'pole';
+  kind: 'tree' | 'pole' | 'rail';
 }
 
 export interface LampPostSpec {
@@ -92,28 +92,57 @@ export const TERRAIN_MID_W = ROAD_HALF_WIDTH + SHOULDER_WIDTH + 9.0;
 export const TERRAIN_FAR_W = 68.0;
 
 /**
+ * Shared curve-clamped terrain reach matching BOTH the rendered terrain mesh
+ * AND the 4-wheel off-road physics raycasts — zero sinking into embankment hills on curves!
+ */
+export function getClampedTerrainWidths(curvature: number): {
+  farWL: number;
+  farWR: number;
+  midWL: number;
+  midWR: number;
+} {
+  const absCurv = Math.max(0.0005, Math.abs(curvature));
+  const farWL = curvature > 0 ? Math.min(TERRAIN_FAR_W, 0.72 / absCurv) : TERRAIN_FAR_W;
+  const farWR = curvature < 0 ? Math.min(TERRAIN_FAR_W, 0.72 / absCurv) : TERRAIN_FAR_W;
+  const midWL = Math.min(TERRAIN_MID_W, farWL * 0.48);
+  const midWR = Math.min(TERRAIN_MID_W, farWR * 0.48);
+  return { farWL, farWR, midWL, midWR };
+}
+
+/**
  * Shared deterministic terrain height offset above road elevation `sp.y`,
  * used by both the rolling terrain mesh AND every tree/shrub/grass/rock/pole
- * so zero props ever float above ditches or sink underneath mounds!
+ * AND off-road vehicle wheel sampling so tires ALWAYS sit ON soil!
  */
-export function getTerrainHeightOffset(s: number, absLat: number, side: -1 | 1): number {
-  const ditch = side < 0 ? -0.18 + Math.sin(s * 0.06) * 0.08 : -0.18 + Math.cos(s * 0.07) * 0.08;
+export function getTerrainHeightOffset(
+  s: number,
+  absLat: number,
+  side: -1 | 1,
+  curvature = 0
+): number {
+  const { farWL, farWR, midWL, midWR } = getClampedTerrainWidths(curvature);
+  const midW = side < 0 ? midWL : midWR;
+  const farW = side < 0 ? farWL : farWR;
+
+  const ditch = side < 0 ? -0.14 + Math.sin(s * 0.06) * 0.06 : -0.14 + Math.cos(s * 0.07) * 0.06;
   const mound =
     side < 0
-      ? 1.65 + Math.sin(s * 0.08 + 0.8) * 0.65 + Math.cos(s * 0.19) * 0.35
-      : 1.55 + Math.cos(s * 0.09 + 2.1) * 0.65 + Math.sin(s * 0.17) * 0.35;
+      ? 1.55 + Math.sin(s * 0.08 + 0.8) * 0.62 + Math.cos(s * 0.19) * 0.34
+      : 1.48 + Math.cos(s * 0.09 + 2.1) * 0.62 + Math.sin(s * 0.17) * 0.34;
   const far =
     side < 0
-      ? 6.2 + Math.sin(s * 0.045 + 1.4) * 2.8 + Math.cos(s * 0.13) * 1.4
-      : 6.8 + Math.cos(s * 0.04 + 2.9) * 2.6 + Math.sin(s * 0.12) * 1.5;
+      ? 7.2 + Math.sin(s * 0.042 + 1.4) * 3.4 + Math.cos(s * 0.12) * 1.6
+      : 7.8 + Math.cos(s * 0.038 + 2.9) * 3.1 + Math.sin(s * 0.11) * 1.7;
 
   const edgeX = ROAD_HALF_WIDTH - 0.18;
-  if (absLat <= edgeX) return ditch * 0.25 - 0.02;
-  if (absLat <= TERRAIN_MID_W) {
-    const t = (absLat - edgeX) / Math.max(0.01, TERRAIN_MID_W - edgeX);
-    return (ditch * 0.25 - 0.02) * (1 - t) + mound * t;
+  if (absLat <= edgeX) return ditch * 0.22 - 0.015;
+  if (absLat <= midW) {
+    const t = (absLat - edgeX) / Math.max(0.01, midW - edgeX);
+    // Smooth eased embankment rise instead of harsh kink at shoulder edge!
+    const smoothT = t * t * (3 - 2 * t);
+    return (ditch * 0.22 - 0.015) * (1 - smoothT) + mound * smoothT;
   }
-  const t = Math.min(1, (absLat - TERRAIN_MID_W) / Math.max(0.01, TERRAIN_FAR_W - TERRAIN_MID_W));
+  const t = Math.min(1, (absLat - midW) / Math.max(0.01, farW - midW));
   return mound * (1 - t) + far * t;
 }
 
@@ -126,10 +155,11 @@ export class TrackGenerator {
   private curvatureState = 0;
   private curvatureVel = 0;
   private targetCurvature = 0;
-  private curHoldRemaining = 96;
+  private curHoldRemaining = 68;
+  private sCurveQueuedDir = 0;
   private elevSlope = 0;
   private elevTargetSlope = 0;
-  private elevHold = 110;
+  private elevHold = 96;
   private lastX = 0;
   private lastY = 0;
   private lastZ = 0;
@@ -177,21 +207,41 @@ export class TrackGenerator {
 
     this.curHoldRemaining -= SAMPLE_STEP_M;
     if (this.curHoldRemaining <= 0) {
-      const roll = this.rng.next();
-      if (roll < 0.28) {
-        this.targetCurvature = this.rng.range(-0.0018, 0.0018);
-        this.curHoldRemaining = this.rng.range(60, 110);
-      } else if (roll < 0.78) {
-        const dir = this.rng.next() < 0.5 ? -1 : 1;
-        this.targetCurvature = dir * this.rng.range(0.0042, 0.0098);
-        this.curHoldRemaining = this.rng.range(54, 105);
+      if (this.sCurveQueuedDir !== 0) {
+        // Complete the second half of a flowing rally S-curve chicane pair!
+        this.targetCurvature = this.sCurveQueuedDir * this.rng.range(0.0055, 0.0105);
+        this.curHoldRemaining = this.rng.range(48, 78);
+        this.sCurveQueuedDir = 0;
       } else {
-        const dir = this.rng.next() < 0.5 ? -1 : 1;
-        this.targetCurvature = dir * this.rng.range(0.011, 0.0165);
-        this.curHoldRemaining = this.rng.range(42, 72);
+        const roll = this.rng.next();
+        if (nextS < 50) {
+          this.targetCurvature = 0;
+          this.curHoldRemaining = 42;
+        } else if (roll < 0.22) {
+          // Fast sightline straightaway
+          this.targetCurvature = this.rng.range(-0.0014, 0.0014);
+          this.curHoldRemaining = this.rng.range(54, 96);
+        } else if (roll < 0.52) {
+          // Rhythmic flowing S-curve pair
+          const dir = this.rng.next() < 0.5 ? -1 : 1;
+          this.targetCurvature = dir * this.rng.range(0.0055, 0.0102);
+          this.curHoldRemaining = this.rng.range(44, 68);
+          this.sCurveQueuedDir = -dir;
+        } else if (roll < 0.82) {
+          // Medium sweeping rally bend
+          const dir = this.rng.next() < 0.5 ? -1 : 1;
+          this.targetCurvature = dir * this.rng.range(0.0044, 0.0094);
+          this.curHoldRemaining = this.rng.range(56, 102);
+        } else {
+          // Tight technical forest hairpin with generous banking
+          const dir = this.rng.next() < 0.5 ? -1 : 1;
+          this.targetCurvature = dir * this.rng.range(0.0115, 0.0168);
+          this.curHoldRemaining = this.rng.range(40, 66);
+        }
       }
       if (this.mode === 'sprint' && nextS > 2360 && nextS < 2680) {
         this.targetCurvature = 0;
+        this.sCurveQueuedDir = 0;
         this.curHoldRemaining = 300;
       }
     }
@@ -205,14 +255,14 @@ export class TrackGenerator {
     if (this.lastHeading > 1.25 && this.curvatureState > 0) this.targetCurvature = -Math.abs(this.targetCurvature);
     if (this.lastHeading < -1.25 && this.curvatureState < 0) this.targetCurvature = Math.abs(this.targetCurvature);
 
-    // Smooth rolling hills (very subtle, believable boreal highway grades)
+    // Richer rolling alpine forest elevation (gentle crests & dips that excite suspension!)
     this.elevHold -= SAMPLE_STEP_M;
     if (this.elevHold <= 0) {
-      const targetRelY = this.rng.range(-3.2, 4.8);
-      this.elevTargetSlope = Math.max(-0.036, Math.min(0.036, (targetRelY - this.lastY) * 0.008));
-      this.elevHold = this.rng.range(85, 160);
+      const targetRelY = this.rng.range(-5.8, 9.2);
+      this.elevTargetSlope = Math.max(-0.052, Math.min(0.052, (targetRelY - this.lastY) * 0.011));
+      this.elevHold = this.rng.range(72, 136);
     }
-    this.elevSlope += (this.elevTargetSlope - this.elevSlope) * 0.045;
+    this.elevSlope += (this.elevTargetSlope - this.elevSlope) * 0.055;
 
     const newHeading = this.lastHeading + this.curvatureState * SAMPLE_STEP_M;
     const midHeading = (this.lastHeading + newHeading) * 0.5;
@@ -392,9 +442,12 @@ export class TrackGenerator {
 
     for (let s = s0; s < s1; s += step) {
       const sp = this.sampleAtS(s);
+      // Organic forest density modulation (occasional scenic forest clearings vs dense pine tunnels!)
+      const clearingMod = 0.72 + 0.35 * Math.sin(s * 0.017 + this.seedNum * 0.003);
       for (const side of [-1, 1] as const) {
         const rows = density >= 0.85 ? 4 : 3;
         for (let r = 0; r < rows; r++) {
+          if (r === 0 && clearingMod < 0.56 && chunkRng.next() < 0.45) continue;
           const baseDist = ROAD_HALF_WIDTH + 4.35 + r * 5.6 + chunkRng.range(0.0, 4.8);
           const jitterAlong = chunkRng.range(-2.3, 2.3);
           const tx = sp.x + sp.rx * side * baseDist + sp.tx * jitterAlong;
@@ -403,7 +456,7 @@ export class TrackGenerator {
           out.push({
             id: this.nextObstacleId++,
             x: tx,
-            y: sp.y + getTerrainHeightOffset(s + jitterAlong, baseDist, side) - 0.18,
+            y: sp.y + getTerrainHeightOffset(s + jitterAlong, baseDist, side, sp.curvature) - 0.18,
             z: tz,
             scale,
             rotY: chunkRng.range(0, Math.PI * 2),

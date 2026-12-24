@@ -102,13 +102,13 @@ function finishToParams(finish: PaintFinish, isRim: boolean): FinishParams {
     case 'metallic':
     default:
       return {
-        metalness: isRim ? 0.78 : 0.78,
-        roughness: isRim ? 0.28 : 0.22,
+        metalness: isRim ? 0.78 : 0.76,
+        roughness: isRim ? 0.28 : 0.24,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.11,
+        clearcoatRoughness: 0.14,
         iridescence: 0,
         iridescenceIOR: 1.3,
-        envMapIntensity: isRim ? 0.60 : 0.54,
+        envMapIntensity: isRim ? 0.56 : 0.48,
       };
   }
 }
@@ -224,11 +224,21 @@ function splitGeometryByCarSide(
 
 export class SportsCarModel {
   public readonly root = new THREE.Group();
+  public readonly headlightRig = new THREE.Group();
+  private headlightBody = new THREE.Group();
+  private cockpitHoodGroup = new THREE.Group();
   public readonly bodyGroup = new THREE.Group();
   private wheelRigs: WheelRig[] = [];
   private origSteeringWheel: THREE.Object3D | null = null;
   private origInteriorShell: THREE.Object3D | null = null;
   private exteriorWiperParts: THREE.Object3D[] = [];
+  private sideGlassMeshes: THREE.Object3D[] = [];
+
+  public realWindshieldGeo: THREE.BufferGeometry | null = null;
+  public realSideLeftGeo: THREE.BufferGeometry | null = null;
+  public realSideRightGeo: THREE.BufferGeometry | null = null;
+  public realMirrorLeftGeo: THREE.BufferGeometry | null = null;
+  public realMirrorRightGeo: THREE.BufferGeometry | null = null;
 
   private bodyPaintMat: THREE.MeshPhysicalMaterial | null = null;
   private rimMaterials: THREE.MeshPhysicalMaterial[] = [];
@@ -268,6 +278,9 @@ export class SportsCarModel {
 
   constructor() {
     this.root.add(this.bodyGroup);
+    this.headlightRig.add(this.headlightBody);
+    this.cockpitHoodGroup.visible = false;
+    this.headlightBody.add(this.cockpitHoodGroup);
     this.beadNormalTex = createRainBeadNormalMap();
     this.microFlakeTex = this.createMicroFlakeNormalMap();
     this.emblemTex = createCorvetteEmblemTexture();
@@ -324,21 +337,21 @@ export class SportsCarModel {
       ctx.restore();
     };
 
-    // Broad feathered floorpan ambient occlusion
-    drawEllipseAO(256, 256, 175, 205, 0.72);
-    drawEllipseAO(256, 256, 128, 165, 0.54);
-    // Deep contact pools directly beneath each of the 4 Corvette tire patches!
-    const wheelU = (x: number) => 256 + (x / 1.45) * 256;
-    const wheelV = (z: number) => 256 + (z / 2.80) * 256;
+    // Broad feathered floorpan ambient occlusion + crisp tight sill/bumper shadow core
+    drawEllipseAO(256, 256, 168, 202, 0.80);
+    drawEllipseAO(256, 256, 118, 158, 0.68);
+    // Deep contact pools directly beneath each of the 4 tire patches!
+    const wheelU = (x: number) => 256 + (x / 1.40) * 256;
+    const wheelV = (z: number) => 256 + (z / 2.70) * 256;
     for (const [wx, wz] of [[-0.774, -1.345], [0.774, -1.345], [-0.774, 1.350], [0.774, 1.350]]) {
-      drawEllipseAO(wheelU(wx), wheelV(wz), 52, 62, 0.88);
+      drawEllipseAO(wheelU(wx), wheelV(wz), 56, 66, 0.94);
     }
 
     const tex = new THREE.CanvasTexture(c);
     tex.anisotropy = 4;
     const plane = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.90, 5.60),
-      new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, opacity: 0.94, polygonOffset: true, polygonOffsetFactor: -1 })
+      new THREE.PlaneGeometry(2.78, 5.38),
+      new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, opacity: 0.96, polygonOffset: true, polygonOffsetFactor: -1 })
     );
     plane.rotation.x = -Math.PI / 2;
     plane.position.set(0, 0.014, 0);
@@ -346,22 +359,72 @@ export class SportsCarModel {
   }
 
   private createShadowProxy(): void {
-    // Low-poly sculpted coupe hull + 4 wheel cylinders (~180 tris total vs 979k tris!)
-    // Casts razor-crisp shifting wheel-arch & chassis shadows from the dynamic overhead streetlight!
+    // Multi-section sculpted Corvette C7 fastback silhouette proxy (~380 tris vs 979k tris)
+    // Tapered curved nose, narrow pinched glasshouse, flared rear haunches, wing mirrors & 4 wheel cylinders
+    // — casts an unmistakable organic sports-car shadow with ZERO boxy edges!
     const proxyMat = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
-    const lowerHull = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.44, 4.18), proxyMat);
-    lowerHull.position.set(0, 0.54, 0);
-    lowerHull.castShadow = true;
-    const nose = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.28, 0.95), proxyMat);
-    nose.position.set(0, 0.40, -1.92);
-    nose.rotation.x = 0.14;
-    nose.castShadow = true;
-    const cabinHull = new THREE.Mesh(new THREE.BoxGeometry(1.38, 0.42, 1.88), proxyMat);
-    cabinHull.position.set(0, 0.94, 0.24);
-    cabinHull.castShadow = true;
-    this.bodyGroup.add(lowerHull, nose, cabinHull);
 
-    const wCylGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.30, 12);
+    const addSection = (
+      pts: Array<[number, number]>,
+      depth: number,
+      bevelT: number,
+      bevelS: number,
+      yOff = 0
+    ) => {
+      const sh = new THREE.Shape();
+      sh.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i += 2) {
+        const cx = pts[i][0], cy = pts[i][1];
+        const ex = pts[Math.min(i + 1, pts.length - 1)][0];
+        const ey = pts[Math.min(i + 1, pts.length - 1)][1];
+        sh.quadraticCurveTo(cx, cy, ex, ey);
+      }
+      sh.closePath();
+      const g = new THREE.ExtrudeGeometry(sh, {
+        depth, bevelEnabled: true, bevelThickness: bevelT, bevelSize: bevelS, bevelSegments: 3, curveSegments: 14,
+      });
+      g.translate(0, yOff, -depth * 0.5);
+      g.rotateY(-Math.PI / 2); // aligns shape X (-2.10 nose .. +2.10 tail) to carZ (-Z forward!)
+      const m = new THREE.Mesh(g, proxyMat);
+      m.castShadow = true;
+      this.bodyGroup.add(m);
+    };
+
+    // Lower sleek tapered body hull (narrower than outer fenders so beveled shoulders curve organically)
+    addSection([
+      [-2.10, 0.25], [-2.00, 0.46], [-1.72, 0.60],
+      [-1.28, 0.74], [-0.74, 0.80], [-0.15, 0.82],
+      [0.65, 0.83], [1.45, 0.86], [2.04, 0.74],
+      [2.12, 0.48], [1.96, 0.25],
+    ], 1.16, 0.28, 0.05);
+
+    // Pinched teardrop fastback cabin canopy (gives authentic narrow waist shadow from overhead & side sun/moon!)
+    addSection([
+      [-0.78, 0.80], [-0.36, 1.09], [0.08, 1.24],
+      [0.52, 1.25], [0.96, 1.14], [1.62, 0.94],
+      [1.76, 0.80], [0.40, 0.78], [-0.78, 0.80],
+    ], 0.94, 0.22, 0.04);
+
+    // Wide sculpted rear fender haunches + subtle side mirrors
+    const fGeo = new THREE.SphereGeometry(0.46, 12, 8);
+    fGeo.scale(0.68, 0.62, 1.85);
+    for (const sx of [-0.72, 0.72]) {
+      const rf = new THREE.Mesh(fGeo, proxyMat);
+      rf.position.set(sx, 0.56, 1.18);
+      rf.castShadow = true;
+      const ff = new THREE.Mesh(fGeo, proxyMat);
+      ff.position.set(sx * 0.96, 0.52, -1.24);
+      ff.scale.set(0.86, 0.82, 0.78);
+      ff.castShadow = true;
+      const mr = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 6), proxyMat);
+      mr.scale.set(1.25, 0.62, 0.75);
+      mr.position.set(sx * 1.38, 0.92, -0.05);
+      mr.castShadow = true;
+      this.bodyGroup.add(rf, ff, mr);
+    }
+
+    // 4 true wheel cylinders so ground shadows hug each tire arch precisely
+    const wCylGeo = new THREE.CylinderGeometry(0.355, 0.355, 0.29, 14);
     wCylGeo.rotateZ(Math.PI / 2);
     for (const [wx, wy, wz] of [[-0.774, 0.365, -1.345], [0.774, 0.365, -1.345], [-0.774, 0.365, 1.350], [0.774, 0.365, 1.350]]) {
       const wm = new THREE.Mesh(wCylGeo, proxyMat);
@@ -387,31 +450,47 @@ export class SportsCarModel {
 
   private createLightingHardware(): void {
     const volConeMat = new THREE.ShaderMaterial({
-      uniforms: { uColor: { value: new THREE.Color(0xeef3ff) }, uOpacity: { value: 0.026 } },
+      uniforms: THREE.UniformsUtils.merge([
+        THREE.UniformsLib.fog,
+        { uColor: { value: new THREE.Color(0xeef4ff) }, uOpacity: { value: 0.044 } },
+      ]),
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       side: THREE.FrontSide,
+      fog: true,
       vertexShader: /* glsl */ `
+        #include <fog_pars_vertex>
         varying vec2 vUv; varying vec3 vN; varying vec3 vV; varying float vCamDist;
         void main() {
           vUv = uv;
           vN = normalize(normalMatrix * normal);
-          vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          vV = -mv.xyz;
-          vCamDist = length(mv.xyz);
-          gl_Position = projectionMatrix * mv;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          vV = -mvPosition.xyz;
+          vCamDist = length(mvPosition.xyz);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
         }
       `,
       fragmentShader: /* glsl */ `
+        #include <fog_pars_fragment>
         uniform vec3 uColor; uniform float uOpacity;
         varying vec2 vUv; varying vec3 vN; varying vec3 vV; varying float vCamDist;
         void main() {
-          float rim = pow(abs(dot(normalize(vN), normalize(vV))), 3.0);
-          float fade = smoothstep(0.0, 0.65, vUv.y) * smoothstep(1.0, 0.82, vUv.y);
-          float nearFade = smoothstep(1.8, 4.6, vCamDist);
+          float rim = pow(abs(dot(normalize(vN), normalize(vV))), 2.6);
+          float fade = smoothstep(0.0, 0.72, vUv.y) * smoothstep(1.0, 0.80, vUv.y);
+          float nearFade = smoothstep(0.95, 2.9, vCamDist);
           float a = rim * fade * nearFade * uOpacity;
           gl_FragColor = vec4(uColor * a, a);
+          #ifdef USE_FOG
+            float fogAtt = 1.0;
+            #ifdef FOG_EXP2
+              fogAtt = exp(-fogDensity * fogDensity * vFogDepth * vFogDepth);
+            #else
+              fogAtt = 1.0 - smoothstep(fogNear, fogFar, vFogDepth);
+            #endif
+            gl_FragColor.rgb *= fogAtt;
+          #endif
         }
       `,
     });
@@ -446,27 +525,31 @@ export class SportsCarModel {
     });
 
     for (const side of [-1, 1] as const) {
-      const spot = new THREE.SpotLight(0xfff0d8, 165, 150, Math.PI * 0.25, 0.74, 1.12);
+      // Focused automotive beams mounted on independent headlightRig so exterior carModel.root
+      // stays 100% hidden in cockpit mode while real lights & beams still illuminate the road!
+      const spot = new THREE.SpotLight(0xfff1dc, 285, 145, Math.PI * 0.175, 0.62, 1.28);
       spot.position.set(side * 0.66, 0.64, -2.02);
       const target = new THREE.Object3D();
-      target.position.set(side * 0.92, -0.58, -50);
-      this.bodyGroup.add(target);
+      target.position.set(side * 0.72, -0.45, -34);
+      this.headlightBody.add(target);
       spot.target = target;
-      this.bodyGroup.add(spot);
+      this.headlightBody.add(spot);
       this.headlights.push(spot);
 
-      const coneGeo = new THREE.ConeGeometry(4.0, 20, 16, 1, true);
-      coneGeo.translate(0, -10, 0);
+      const coneGeo = new THREE.ConeGeometry(3.5, 22, 16, 1, true);
+      coneGeo.translate(0, -11, 0);
       coneGeo.rotateX(Math.PI / 2);
       const beam = new THREE.Mesh(coneGeo, volConeMat.clone());
       beam.position.set(side * 0.66, 0.62, -2.08);
-      beam.rotation.y = side * 0.02;
-      this.bodyGroup.add(beam);
+      beam.rotation.y = side * 0.015;
+      beam.rotation.x = -0.025;
+      this.headlightBody.add(beam);
       this.headlightBeams.push(beam);
     }
 
-    this.rearGlow = new THREE.PointLight(0xff1414, 0.52, 7.5, 2.2);
-    this.rearGlow.position.set(0, 0.44, 3.35);
+    // Pull rearGlow back/lower so it washes the wet tarmac behind without creating a red dot on the trunk badge!
+    this.rearGlow = new THREE.PointLight(0xff1414, 0.36, 7.5, 2.0);
+    this.rearGlow.position.set(0, 0.28, 3.85);
     this.reverseGlow = new THREE.PointLight(0xeef4ff, 0, 12.0, 1.6);
     this.reverseGlow.position.set(0, 0.72, 2.75);
     this.bodyGroup.add(this.rearGlow, this.reverseGlow);
@@ -476,10 +559,10 @@ export class SportsCarModel {
     this.blinkerLightLeft.position.set(-0.98, 0.74, 2.22);
     this.blinkerLightRight = new THREE.PointLight(0xff9810, 0, 4.2, 2.2);
     this.blinkerLightRight.position.set(0.98, 0.74, 2.22);
-    this.blinkerFrontLightLeft = new THREE.PointLight(0xff9810, 0, 3.2, 2.4);
-    this.blinkerFrontLightLeft.position.set(-1.05, 0.48, -1.78);
-    this.blinkerFrontLightRight = new THREE.PointLight(0xff9810, 0, 3.2, 2.4);
-    this.blinkerFrontLightRight.position.set(1.05, 0.48, -1.78);
+    this.blinkerFrontLightLeft = new THREE.PointLight(0xff9810, 0, 1.8, 2.8);
+    this.blinkerFrontLightLeft.position.set(-0.98, 0.48, -1.86);
+    this.blinkerFrontLightRight = new THREE.PointLight(0xff9810, 0, 1.8, 2.8);
+    this.blinkerFrontLightRight.position.set(0.98, 0.48, -1.86);
     this.bodyGroup.add(this.blinkerLightLeft, this.blinkerLightRight, this.blinkerFrontLightLeft, this.blinkerFrontLightRight);
 
     // Subtle quad exhaust backfire flash on hard upshift/downshift
@@ -682,7 +765,7 @@ export class SportsCarModel {
     carWrap.scale.setScalar(CORVETTE_CONFIG.scale);
     carWrap.position.y = CORVETTE_CONFIG.groundOffsetY;
     carWrap.add(corvetteGltf.scene);
-    corvetteGltf.scene.updateMatrixWorld(true);
+    carWrap.updateMatrixWorld(true);
 
     let totalTris = 0;
     let totalVerts = 0;
@@ -707,8 +790,86 @@ export class SportsCarModel {
       ) {
         this.exteriorWiperParts.push(obj);
       }
+      if (normName === 'Roof_1009' || normParent === 'Roof_1009') {
+        this.sideGlassMeshes.push(obj);
+      }
 
       if (obj instanceof THREE.Mesh) {
+        // Extract exact Corvette curved windshield (Roof_2.005) & side windows (Roof_1.009) in car space
+        // so CockpitRig's raindrop & wiper shader hugs the REAL car silhouette with zero misalignment!
+        if (normName === 'Roof_2005' || normParent === 'Roof_2005') {
+          if (!this.realWindshieldGeo && obj.geometry?.attributes?.position) {
+            const g = obj.geometry.clone();
+            g.applyMatrix4(obj.matrixWorld);
+            g.rotateY(CORVETTE_CONFIG.rotateY);
+            g.translate(0, CORVETTE_CONFIG.groundOffsetY, 0);
+            // Compute clean planar-projected UVs [0..1] across real windshield bounds (X left->right, Y/Z bot->top)
+            g.computeBoundingBox();
+            const bb = g.boundingBox!;
+            const p = g.attributes.position as THREE.BufferAttribute;
+            const uvs = new Float32Array(p.count * 2);
+            const spanX = Math.max(0.01, bb.max.x - bb.min.x);
+            const spanY = Math.max(0.01, bb.max.y - bb.min.y);
+            for (let i = 0; i < p.count; i++) {
+              uvs[i * 2] = (p.getX(i) - bb.min.x) / spanX;
+              uvs[i * 2 + 1] = (p.getY(i) - bb.min.y) / spanY;
+            }
+            g.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+            g.computeVertexNormals();
+            this.realWindshieldGeo = g;
+          }
+        } else if (normName === 'Roof_1009' || normParent === 'Roof_1009') {
+          if (!this.realSideLeftGeo && obj.geometry?.attributes?.position) {
+            const { left, right } = splitGeometryByCarSide(obj.geometry, obj.matrixWorld, 0.05);
+            const bakeSide = (sub: THREE.BufferGeometry | null) => {
+              if (!sub) return null;
+              sub.applyMatrix4(obj.matrixWorld);
+              sub.rotateY(CORVETTE_CONFIG.rotateY);
+              sub.translate(0, CORVETTE_CONFIG.groundOffsetY, 0);
+              sub.computeBoundingBox();
+              const bb = sub.boundingBox!;
+              const p = sub.attributes.position as THREE.BufferAttribute;
+              const uvs = new Float32Array(p.count * 2);
+              const spanZ = Math.max(0.01, bb.max.z - bb.min.z);
+              const spanY = Math.max(0.01, bb.max.y - bb.min.y);
+              for (let i = 0; i < p.count; i++) {
+                uvs[i * 2] = (p.getZ(i) - bb.min.z) / spanZ;
+                uvs[i * 2 + 1] = (p.getY(i) - bb.min.y) / spanY;
+              }
+              sub.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+              sub.computeVertexNormals();
+              return sub;
+            };
+            this.realSideLeftGeo = bakeSide(left);
+            this.realSideRightGeo = bakeSide(right);
+          }
+        } else if (normName === 'Plane001' || normParent === 'Plane001') {
+          // Exact Corvette side-mirror glass faces (`Plane.001`) so live reflections sit flush INSIDE bezels!
+          if (!this.realMirrorLeftGeo && obj.geometry?.attributes?.position) {
+            const { left, right } = splitGeometryByCarSide(obj.geometry, obj.matrixWorld, 0.25);
+            const bakeMirror = (sub: THREE.BufferGeometry | null) => {
+              if (!sub) return null;
+              sub.applyMatrix4(obj.matrixWorld);
+              sub.rotateY(CORVETTE_CONFIG.rotateY);
+              sub.translate(0, CORVETTE_CONFIG.groundOffsetY, 0.004);
+              sub.computeBoundingBox();
+              const bb = sub.boundingBox!;
+              const p = sub.attributes.position as THREE.BufferAttribute;
+              const uvs = new Float32Array(p.count * 2);
+              const spanX = Math.max(0.01, bb.max.x - bb.min.x);
+              const spanY = Math.max(0.01, bb.max.y - bb.min.y);
+              for (let i = 0; i < p.count; i++) {
+                uvs[i * 2] = 1.0 - (p.getX(i) - bb.min.x) / spanX; // mirrored X for authentic rearview reflection!
+                uvs[i * 2 + 1] = (p.getY(i) - bb.min.y) / spanY;
+              }
+              sub.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+              sub.computeVertexNormals();
+              return sub;
+            };
+            this.realMirrorLeftGeo = bakeMirror(left);
+            this.realMirrorRightGeo = bakeMirror(right);
+          }
+        }
         obj.castShadow = false;
         obj.receiveShadow = true;
         totalVerts += obj.geometry.attributes.position?.count ?? 0;
@@ -802,7 +963,14 @@ export class SportsCarModel {
       }
     });
 
-    // Replace real Corvette indicator meshes with left/right independent emissive meshes (zero floating boxes!)
+    // Replace real Corvette indicator meshes with left/right independent emissive meshes
+    // AND anchor each blinker PointLight to the EXACT real lens centroid (zero offset below/beside)!
+    const frontLeftAcc = new THREE.Vector3(), frontRightAcc = new THREE.Vector3();
+    let fLCnt = 0, fRCnt = 0;
+    const rearLeftAcc = new THREE.Vector3(), rearRightAcc = new THREE.Vector3();
+    let rLCnt = 0, rRCnt = 0;
+    const tmpCenter = new THREE.Vector3();
+
     for (const sc of splitCandidates) {
       const m = sc.mesh;
       const parent = m.parent;
@@ -817,6 +985,11 @@ export class SportsCarModel {
         lm.rotation.copy(m.rotation);
         lm.scale.copy(m.scale);
         parent.add(lm);
+        left.computeBoundingBox();
+        left.boundingBox!.getCenter(tmpCenter).applyMatrix4(m.matrixWorld);
+        const carX = -tmpCenter.x, carY = tmpCenter.y + CORVETTE_CONFIG.groundOffsetY, carZ = -tmpCenter.z;
+        if (sc.kind === 'front-amber') { frontLeftAcc.x += carX; frontLeftAcc.y += carY; frontLeftAcc.z += carZ; fLCnt++; }
+        else { rearLeftAcc.x += carX; rearLeftAcc.y += carY; rearLeftAcc.z += carZ; rLCnt++; }
       }
       if (right) {
         const rm = new THREE.Mesh(right, rMat);
@@ -824,9 +997,39 @@ export class SportsCarModel {
         rm.rotation.copy(m.rotation);
         rm.scale.copy(m.scale);
         parent.add(rm);
+        right.computeBoundingBox();
+        right.boundingBox!.getCenter(tmpCenter).applyMatrix4(m.matrixWorld);
+        const carX = -tmpCenter.x, carY = tmpCenter.y + CORVETTE_CONFIG.groundOffsetY, carZ = -tmpCenter.z;
+        if (sc.kind === 'front-amber') { frontRightAcc.x += carX; frontRightAcc.y += carY; frontRightAcc.z += carZ; fRCnt++; }
+        else { rearRightAcc.x += carX; rearRightAcc.y += carY; rearRightAcc.z += carZ; rRCnt++; }
       }
       m.visible = false;
     }
+
+    if (fLCnt > 0) this.blinkerFrontLightLeft.position.set(frontLeftAcc.x / fLCnt - 0.08, frontLeftAcc.y / fLCnt, frontLeftAcc.z / fLCnt - 0.14);
+    if (fRCnt > 0) this.blinkerFrontLightRight.position.set(frontRightAcc.x / fRCnt + 0.08, frontRightAcc.y / fRCnt, frontRightAcc.z / fRCnt - 0.14);
+    if (rLCnt > 0) this.blinkerLightLeft.position.set(rearLeftAcc.x / rLCnt - 0.04, rearLeftAcc.y / rLCnt, rearLeftAcc.z / rLCnt + 0.08);
+    if (rRCnt > 0) this.blinkerLightRight.position.set(rearRightAcc.x / rRCnt + 0.04, rearRightAcc.y / rRCnt, rearRightAcc.z / rRCnt + 0.08);
+
+    // Clone ONLY the real Corvette hood & front fender meshes into cockpitHoodGroup
+    // so cockpit mode displays the EXACT aligned real hood & fender haunches with ZERO rear/wheel/interior draw!
+    this.cockpitHoodGroup.clear();
+    corvetteGltf.scene.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const n = obj.name.replace(/\./g, '');
+      const pn = (obj.parent?.name || '').replace(/\./g, '');
+      const isHoodOrFender =
+        n.startsWith('Hood') || pn.startsWith('Hood') ||
+        n.startsWith('Front_Fender') || pn.startsWith('Front_Fender');
+      if (isHoodOrFender) {
+        const clone = new THREE.Mesh(obj.geometry, obj.material);
+        clone.matrixAutoUpdate = false;
+        clone.matrix.copy(obj.matrixWorld);
+        clone.castShadow = false;
+        clone.receiveShadow = true;
+        this.cockpitHoodGroup.add(clone);
+      }
+    });
 
     this.bodyGroup.add(carWrap);
 
@@ -976,32 +1179,55 @@ export class SportsCarModel {
     }
   }
 
+  public setDynamicEnvMap(cubeTex: THREE.CubeTexture): void {
+    if (this.bodyPaintMat) {
+      this.bodyPaintMat.envMap = cubeTex;
+      this.bodyPaintMat.needsUpdate = true;
+    }
+    for (const rm of this.rimMaterials) {
+      rm.envMap = cubeTex;
+      rm.needsUpdate = true;
+    }
+  }
+
   public setCockpitMode(inCockpit: boolean): void {
-    this.root.visible = true;
+    // Independent cockpit optimization: hide the full 979k-tri Corvette GLB in cockpit view,
+    // showing ONLY the exact real Corvette hood/front fenders + headlightRig!
+    this.root.visible = !inCockpit;
+    this.headlightRig.visible = true;
+    this.cockpitHoodGroup.visible = inCockpit;
     if (this.origSteeringWheel) this.origSteeringWheel.visible = !inCockpit;
     if (this.origInteriorShell) this.origInteriorShell.visible = !inCockpit;
     for (const wp of this.exteriorWiperParts) wp.visible = !inCockpit;
+    for (const sg of this.sideGlassMeshes) sg.visible = !inCockpit;
   }
 
   public setLights(lightsOn: boolean, highBeams: boolean): void {
-    const intensity = !lightsOn ? 0 : highBeams ? 195 : 120;
-    const dist = highBeams ? 160 : 140;
-    for (const s of this.headlights) {
+    const intensity = !lightsOn ? 0 : highBeams ? 420 : 260;
+    const dist = highBeams ? 175 : 138;
+    const ang = highBeams ? Math.PI * 0.22 : Math.PI * 0.17;
+    for (let i = 0; i < this.headlights.length; i++) {
+      const s = this.headlights[i];
+      const side = i === 0 ? -1 : 1;
       s.intensity = intensity;
       s.distance = dist;
+      s.angle = ang;
+      s.color.setHex(highBeams ? 0xeef5ff : 0xfff1dc);
+      s.target.position.set(side * (highBeams ? 0.86 : 0.72), highBeams ? -0.25 : -0.45, highBeams ? -56 : -34);
     }
     for (const b of this.headlightBeams) {
       b.visible = lightsOn;
       const mat = b.material as THREE.ShaderMaterial;
       if (mat.uniforms?.uOpacity) {
-        const weatherBoost = this.currentWeather === 'foggy' ? 1.35 : this.currentWeather === 'snow' ? 0.72 : 1.0;
-        mat.uniforms.uOpacity.value = (highBeams ? 0.044 : 0.026) * weatherBoost;
+        const weatherBoost = this.currentWeather === 'foggy' ? 1.48 : this.currentWeather === 'snow' ? 0.88 : this.currentWeather === 'clear' ? 0.65 : 1.0;
+        mat.uniforms.uOpacity.value = (highBeams ? 0.068 : 0.044) * weatherBoost;
       }
+      b.scale.set(highBeams ? 1.18 : 1.0, highBeams ? 1.14 : 1.0, highBeams ? 1.28 : 1.0);
     }
-    for (const hm of this.headEmitterMats) hm.emissiveIntensity = lightsOn ? 2.3 : 0.0;
+    for (const hm of this.headEmitterMats) hm.emissiveIntensity = lightsOn ? (highBeams ? 3.2 : 2.3) : 0.0;
     for (const tm of this.tailEmitterMats) tm.emissiveIntensity = lightsOn ? 0.62 : 0.04;
     this.sideMarkerRearMat.emissiveIntensity = lightsOn ? 0.45 : 0.04;
-    this.rearGlow.intensity = lightsOn ? 0.52 : 0.0;
+    this.rearGlow.intensity = lightsOn ? 0.36 : 0.0;
   }
 
   public sync(
@@ -1015,6 +1241,8 @@ export class SportsCarModel {
   ): void {
     this.root.position.set(state.x, state.y, state.z);
     this.root.rotation.set(0, state.heading, 0);
+    this.headlightRig.position.set(state.x, state.y, state.z);
+    this.headlightRig.rotation.set(0, state.heading, 0);
 
     // Clearcoat rain beads stream backward slightly with car velocity
     if (this.currentWeather === 'rain') {
@@ -1029,16 +1257,22 @@ export class SportsCarModel {
 
     this.bodyGroup.position.y = (state.heaveOffset ?? 0) + vibY;
     this.bodyGroup.rotation.set(state.pitch, 0, state.roll);
+    this.headlightBody.position.y = (state.heaveOffset ?? 0) + vibY;
+    this.headlightBody.rotation.set(state.pitch, 0, state.roll);
 
-    // Dynamic wheel vertical travel, steering angle, cornering camber & spin!
-    for (const rig of this.wheelRigs) {
-      const ws = state.wheels.find((w) => w.id === rig.id);
+    // Dynamic wheel vertical travel, steering angle, cornering camber & spin (zero per-frame closures!)
+    for (let i = 0; i < this.wheelRigs.length; i++) {
+      const rig = this.wheelRigs[i];
+      let ws: PhysicsState['wheels'][number] | undefined;
+      for (let j = 0; j < state.wheels.length; j++) {
+        if (state.wheels[j].id === rig.id) { ws = state.wheels[j]; break; }
+      }
       if (!ws) continue;
-      rig.steerPivot.position.y = rig.baseY + ws.compression * 0.55;
+      rig.steerPivot.position.y = rig.baseY + ws.compression * 0.92;
       rig.steerPivot.rotation.y = ws.steerAngle;
-      // Subtle dynamic negative camber under cornering load (adds authentic motorsport planted stance!)
+      // Subtle dynamic negative camber under cornering load + slight squat camber under heavy acceleration
       const staticCamber = rig.isFront ? -0.022 : -0.032;
-      const dynCamber = rig.isFront ? -state.latG * 0.018 : -state.latG * 0.010;
+      const dynCamber = rig.isFront ? -state.latG * 0.022 : -state.latG * 0.014 - Math.max(0, state.longG) * 0.012;
       rig.camberPivot.rotation.z = (rig.isLeft ? -1 : 1) * (staticCamber + dynCamber);
       rig.spinPivot.rotation.x = ws.spinAngle;
     }
@@ -1061,7 +1295,7 @@ export class SportsCarModel {
       }
     }
     this.reverseGlow.intensity = reverse ? 8.5 : 0.0;
-    this.rearGlow.intensity = braking ? 1.35 : lightsOn ? 0.52 : 0.0;
+    this.rearGlow.intensity = braking ? 0.92 : lightsOn ? 0.36 : 0.0;
 
     // Real Corvette lens blinkers (front amber markers + rear outer tail blinkers!) — zero floating boxes!
     const leftActive = blinkerOn && (blinker === 'left' || blinker === 'hazard');
@@ -1087,10 +1321,10 @@ export class SportsCarModel {
       this.rearBlinkRightMat.emissiveIntensity = braking ? 1.80 : lightsOn ? 0.60 : 0.04;
     }
 
-    this.blinkerLightLeft.intensity = leftActive ? 0.85 : 0;
-    this.blinkerLightRight.intensity = rightActive ? 0.85 : 0;
-    this.blinkerFrontLightLeft.intensity = leftActive ? 0.45 : 0;
-    this.blinkerFrontLightRight.intensity = rightActive ? 0.45 : 0;
+    this.blinkerLightLeft.intensity = leftActive ? 0.72 : 0;
+    this.blinkerLightRight.intensity = rightActive ? 0.72 : 0;
+    this.blinkerFrontLightLeft.intensity = leftActive ? 0.24 : 0;
+    this.blinkerFrontLightRight.intensity = rightActive ? 0.24 : 0;
 
     // Subtle exhaust pop flash on gear shift!
     if (state.shiftPulse > 0.72) {

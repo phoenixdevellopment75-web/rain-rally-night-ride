@@ -1,6 +1,6 @@
 export type GameMode = 'rally' | 'sprint';
 export type GamePhase = 'loading' | 'menu' | 'playing' | 'paused' | 'finished';
-export type CameraMode = 'cockpit' | 'chase' | 'hood' | 'orbit';
+export type CameraMode = 'chase' | 'hood' | 'road' | 'orbit';
 export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 export type NightShadowMode = 'ao' | 'dynamic';
 export type FpsLimit = 30 | 60 | 0; // 0 = unlimited
@@ -70,14 +70,32 @@ export interface StoredSettings {
   bestSprintMs: number | null;
 }
 
+export interface RegisteredPlayer {
+  id: string;
+  name: string;
+  country: string;
+  carColor: string;
+  carFinish: PaintFinish;
+  runsCount: number;
+  totalDistanceM: number;
+  bestRallyMeters: number;
+  bestSprintMs: number | null;
+  topSpeedKmh: number;
+  joinedAt: string;
+  lastActiveAt: string;
+}
+
 export interface LeaderboardEntry {
   id: string;
+  playerId?: string;
   name: string;
   country: string;
   mode: GameMode;
   value: number; // meters for rally, ms for sprint
   date: string;
   seed?: string;
+  carColor?: string;
+  topSpeedKmh?: number;
 }
 
 export interface Pacenote {
@@ -180,10 +198,10 @@ export const DEFAULT_SETTINGS: StoredSettings = {
     renderDistance: 320,
     roadReflectionScale: 0.35,
     nightShadowMode: 'dynamic',
-    foliageDensity: 0.80,
-    rainCount: 2200,
+    foliageDensity: 0.78,
+    rainCount: 1900,
     bloomEnabled: true,
-    lensDistortionEnabled: true,
+    lensDistortionEnabled: false,
     fpsLimit: 60,
     aa: '2x',
     showHud: true,

@@ -2,22 +2,20 @@ import * as THREE from 'three';
 import type { CameraMode, SeatConfig } from '../types';
 import type { DrivingInput } from '../core/input';
 import type { PhysicsState } from '../vehicle/physics';
-import { CORVETTE_CONFIG } from '../vehicle/carModel';
 
 export class CameraController {
   private camera: THREE.PerspectiveCamera;
-  public mode: CameraMode = 'cockpit';
+  public mode: CameraMode = 'chase';
   private seatBase: SeatConfig;
   private seatAtSpeed: SeatConfig;
 
   private lookYaw = 0;
   private lookPitch = 0;
-  private zoomBlend = 0;
 
   private chaseOrbitYaw = 0;
   private chaseOrbitPitch = 0;
   private chaseSwaySmooth = 0;
-  private chaseDistSmooth = 3.95;
+  private chaseDistSmooth = 4.15;
 
   private orbitYaw = 0.62;
   private orbitPitch = 0.22;
@@ -27,14 +25,12 @@ export class CameraController {
   private orbitDistSmooth = 4.65;
 
   private shakeMag = 0;
-  private readonly driverX = CORVETTE_CONFIG.steeringWheelAnchor.x; // -0.387
   public menuShotIndex = 0;
   private readonly shotDuration = 5.6;
 
-  public getMenuShotKind(timeSec: number): 'exterior' | 'interior' {
-    const idx = Math.floor(timeSec / this.shotDuration) % 5;
-    this.menuShotIndex = idx;
-    return idx === 1 ? 'interior' : 'exterior';
+  public getMenuShotKind(timeSec: number): 'exterior' {
+    this.menuShotIndex = Math.floor(timeSec / this.shotDuration) % 5;
+    return 'exterior';
   }
 
   constructor(camera: THREE.PerspectiveCamera, seatBase: SeatConfig, seatAtSpeed: SeatConfig) {
@@ -49,7 +45,7 @@ export class CameraController {
   }
 
   public cycleMode(): CameraMode {
-    const order: CameraMode[] = ['cockpit', 'chase', 'hood', 'orbit'];
+    const order: CameraMode[] = ['chase', 'hood', 'road', 'orbit'];
     const i = order.indexOf(this.mode);
     this.mode = order[(i + 1) % order.length];
     return this.mode;
@@ -91,14 +87,13 @@ export class CameraController {
         this.camera.position.set(cx + Math.sin(ang) * dist, cy + h, cz - Math.cos(ang) * dist);
         this.camera.lookAt(cx + 0.05, cy + 0.80, cz - 0.12);
       } else if (shotIdx === 1) {
-        // Shot 1: Intimate interior cockpit slider panning across steering wheel, OLED cluster & retro cassette deck
-        const lx = THREE.MathUtils.lerp(-0.46, 0.10, s);
-        const ly = THREE.MathUtils.lerp(1.06, 0.99, s);
-        const lz = THREE.MathUtils.lerp(0.22, 0.06, s);
-        this.camera.fov = 58;
+        // Shot 1: Low road-skimming dramatic nose approach cutting through wet streetlight reflections
+        const zOff = THREE.MathUtils.lerp(-5.6, -3.4, s);
+        const xOff = THREE.MathUtils.lerp(-1.15, 0.85, s);
+        this.camera.fov = 52;
         this.camera.updateProjectionMatrix();
-        this.camera.position.set(cx + lx, cy + ly, cz + lz);
-        this.camera.lookAt(cx + THREE.MathUtils.lerp(-0.34, 0.04, s), cy + THREE.MathUtils.lerp(0.84, 0.78, s), cz - 0.44);
+        this.camera.position.set(cx + xOff, cy + 0.42, cz + zOff);
+        this.camera.lookAt(cx, cy + 0.68, cz - 0.4);
       } else if (shotIdx === 2) {
         // Shot 2: Sweeping low rear-3/4 shot showcasing quad taillights, exhausts & wet reflections
         const ang = THREE.MathUtils.lerp(0.45, 1.05, s);
@@ -139,7 +134,7 @@ export class CameraController {
         this.lookPitch = Math.max(-0.55, Math.min(0.55, this.lookPitch - input.lookDeltaY * 0.0038));
       }
     } else if (!input.isDragging) {
-      if (this.mode === 'cockpit') {
+      if (this.mode === 'hood' || this.mode === 'road') {
         this.lookYaw *= Math.exp(-3.2 * dt);
         this.lookPitch *= Math.exp(-3.2 * dt);
       } else if (this.mode === 'chase') {
@@ -162,34 +157,23 @@ export class CameraController {
     const rgtX = Math.cos(state.heading);
     const rgtZ = -Math.sin(state.heading);
 
-    if (this.mode === 'cockpit') {
-      this.zoomBlend += ((input.zoomHeld ? 1 : 0) - this.zoomBlend) * Math.min(1, dt * 9);
-
-      const ox = THREE.MathUtils.lerp(this.seatBase.offsetX, this.seatAtSpeed.offsetX, speedT);
-      const oy = THREE.MathUtils.lerp(this.seatBase.offsetY, this.seatAtSpeed.offsetY, speedT);
-      const oz = THREE.MathUtils.lerp(this.seatBase.offsetZ, this.seatAtSpeed.offsetZ, speedT);
-      const tilt = THREE.MathUtils.lerp(this.seatBase.tiltDeg, this.seatAtSpeed.tiltDeg, speedT);
-
-      const headBob = Math.min(1, Math.max(0, (state.speedKmh - 18) / 110)) * Math.sin(timeSec * 10.5) * 0.0026;
-      const targetFov = THREE.MathUtils.lerp(56 + speedT * 16, 32, this.zoomBlend);
+    if (this.mode === 'road') {
+      // Low asphalt-skimming front bumper rally camera (positioned cleanly ahead of 2.25m Corvette nose!)
+      const ox = THREE.MathUtils.lerp(this.seatBase.offsetX, this.seatAtSpeed.offsetX, speedT) * 0.4;
+      const targetFov = 64 + speedT * 16;
       this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 8);
       this.camera.updateProjectionMatrix();
-
-      // Calm, planted Assetto Corsa cockpit view (minimal nauseating bounce while preserving speed/G feel!)
-      const lx = this.driverX + ox - state.latG * 0.010 + this.zoomBlend * 0.24 + shakeX;
-      const ly = 1.072 + oy + headBob - this.zoomBlend * 0.12 + shakeY;
-      const lz = 0.185 + oz - state.longG * 0.010 - this.zoomBlend * 0.12;
-
+      const roadPulse = Math.min(1, speedT * 1.1) * Math.sin(timeSec * 16.0) * 0.004;
       this.camera.position.set(
-        state.x + rgtX * lx + fwdX * -lz,
-        state.y + ly + (state.heaveOffset ?? 0) * 0.88,
-        state.z + rgtZ * lx + fwdZ * -lz
+        state.x + fwdX * 2.52 + rgtX * ox + shakeX,
+        state.y + 0.44 + (state.heaveOffset ?? 0) * 0.55 + roadPulse + shakeY * 0.7,
+        state.z + fwdZ * 2.52 + rgtZ * ox
       );
       this.camera.rotation.order = 'YXZ';
       this.camera.rotation.set(
-        (-tilt * Math.PI) / 180 - 0.024 + this.lookPitch + state.pitch * 0.88 - this.zoomBlend * 0.22,
-        state.heading + this.lookYaw - state.steerAngle * 0.075 - this.zoomBlend * 0.44,
-        state.roll * 0.88 - state.steerAngle * 0.048 * speedT
+        state.pitch * 0.55 - 0.03 + this.lookPitch * 0.4,
+        state.heading + this.lookYaw * 0.45 - state.steerAngle * 0.05,
+        state.roll * 0.45 - state.steerAngle * 0.055 * speedT
       );
       return;
     }

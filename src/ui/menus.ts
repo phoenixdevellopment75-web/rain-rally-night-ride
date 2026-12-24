@@ -1,5 +1,12 @@
 import type { AudioEngine } from '../core/audio';
-import { formatTimeMs, loadLeaderboard } from '../storage';
+import {
+  exportLeaderboardJson,
+  formatTimeMs,
+  importLeaderboardJson,
+  loadLeaderboard,
+  loadPlayers,
+  upsertPlayer,
+} from '../storage';
 import {
   DEFAULT_SEAT_BASE,
   DEFAULT_SEAT_SPEED,
@@ -25,6 +32,7 @@ type ActiveModal = 'none' | 'pause' | 'settings' | 'leaderboard' | 'stereo' | 'f
 
 export class MenuSystem {
   public readonly el: HTMLDivElement;
+  private menuVideo: HTMLVideoElement;
   private menuLayer: HTMLDivElement;
   private modalHost: HTMLDivElement;
   private loadingEl: HTMLDivElement;
@@ -33,7 +41,9 @@ export class MenuSystem {
   private activeModal: ActiveModal = 'none';
   private settingsTab: 'graphics' | 'tune' | 'controls' | 'audio' | 'seat' = 'graphics';
   private seatTab: 'base' | 'speed' = 'base';
-  private boardTab: GameMode = 'rally';
+  private boardTab: 'players' | GameMode = 'players';
+  private boardSearch = '';
+  private boardStatus = '';
   private settings: StoredSettings;
   private audio: AudioEngine;
   private cb: MenuCallbacks;
@@ -45,6 +55,35 @@ export class MenuSystem {
     this.cb = cb;
 
     this.el = document.createElement('div');
+
+    // Prerecorded cinematic showcase video (VP9 WebM primary + Main-profile BT.709 MP4 fallback; zero live GPU load on homepage!)
+    this.menuVideo = document.createElement('video');
+    this.menuVideo.className = 'menu-bg-video';
+    this.menuVideo.autoplay = true;
+    this.menuVideo.loop = true;
+    this.menuVideo.muted = true;
+    this.menuVideo.playsInline = true;
+    this.menuVideo.preload = 'auto';
+    this.menuVideo.style.display = 'none';
+    if (!window.location.search.includes('showcase=1')) {
+      this.menuVideo.poster = './video/menu-poster.jpg';
+      const webmSrc = document.createElement('source');
+      webmSrc.src = './video/menu-showcase.webm';
+      webmSrc.type = 'video/webm';
+      const mp4Src = document.createElement('source');
+      mp4Src.src = './video/menu-showcase.mp4';
+      mp4Src.type = 'video/mp4';
+      const hideOnBroken = () => {
+        this.menuVideo.style.display = 'none';
+      };
+      this.menuVideo.addEventListener('error', hideOnBroken);
+      mp4Src.addEventListener('error', hideOnBroken);
+      this.menuVideo.addEventListener('playing', () => {
+        this.menuVideo.style.opacity = '1';
+      });
+      this.menuVideo.append(webmSrc, mp4Src);
+    }
+    this.el.appendChild(this.menuVideo);
 
     // Loading screen
     this.loadingEl = document.createElement('div');
@@ -86,7 +125,20 @@ export class MenuSystem {
 
   public setShowMainMenu(show: boolean): void {
     this.menuLayer.style.display = show ? 'flex' : 'none';
+    this.setMenuVideoVisible(show && this.activeModal !== 'settings');
     if (show) this.renderMainMenu();
+  }
+
+  public setMenuVideoVisible(show: boolean): void {
+    const allowed = show && !window.location.search.includes('showcase=1');
+    const next = allowed ? 'block' : 'none';
+    if (this.menuVideo.style.display === next) return;
+    this.menuVideo.style.display = next;
+    if (allowed) {
+      this.menuVideo.play().catch(() => {});
+    } else {
+      this.menuVideo.pause();
+    }
   }
 
   public getActiveModal(): ActiveModal {
@@ -142,34 +194,48 @@ export class MenuSystem {
 
     this.menuLayer.innerHTML = `
       <div class="menu-top">
-        <span class="menu-tag">${wxTag}</span>
-        <button class="pill-btn" data-act="fs">Full screen</button>
+        <button class="pill-btn menu-weather-pill" data-act="weather">
+          <span class="menu-status-dot"></span>
+          <span>${wxTag}</span>
+        </button>
+        <div class="menu-top-right">
+          <button class="pill-btn menu-driver-pill" data-act="name" title="Switch or register driver">
+            <span class="board-swatch" style="background:${this.escapeHtml(this.settings.tuning.carColor)}"></span>
+            <span>${this.escapeHtml(this.settings.playerName)}</span>
+          </button>
+          <button class="pill-btn" data-act="fs">Full screen</button>
+        </div>
       </div>
 
       <div class="menu-center">
-        <div class="menu-row">
-          <button class="mode-btn" data-act="rally">
+        <div class="menu-hero">
+          <div class="menu-temp">+4°</div>
+          <div class="menu-hero-rule"></div>
+          <div class="menu-subtitle">Rain rally · Night ride</div>
+        </div>
+
+        <div class="menu-mode-grid">
+          <button class="mode-card" data-act="rally">
+            <span class="mode-card-kicker">ENDLESS</span>
             <span class="mode-glyph">∞</span>
             <span class="mode-label">Endless rally</span>
             <span class="mode-best">${rallyBest}</span>
           </button>
 
-          <div class="menu-hero">
-            <div class="menu-temp">+4°</div>
-            <div class="menu-subtitle">Rain rally and sprint</div>
-          </div>
-
-          <button class="mode-btn" data-act="sprint">
+          <button class="mode-card mode-card-sprint" data-act="sprint">
+            <span class="mode-card-kicker">TIME TRIAL</span>
             <span class="mode-glyph">&gt;&gt;&gt;</span>
-            <span class="mode-label">Sprint</span>
+            <span class="mode-label">Sprint · 2500 m</span>
             <span class="mode-best">${sprintBest}</span>
           </button>
         </div>
 
         <div class="menu-links">
-          <button class="text-btn" data-act="name">${this.escapeHtml(this.settings.playerName)}</button>
-          <span style="color:var(--text-muted)">·</span>
           <button class="text-btn" data-act="board">Leaderboard</button>
+          <span class="menu-sep">·</span>
+          <button class="text-btn" data-act="tune">Tune car</button>
+          <span class="menu-sep">·</span>
+          <button class="text-btn" data-act="settings">Settings</button>
         </div>
       </div>
 
@@ -178,11 +244,10 @@ export class MenuSystem {
           <button class="icon-btn" data-act="settings" title="Settings">
             <svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
           </button>
-          <span class="perf-hint">Drag to look · C switches cockpit &amp; exterior car</span>
+          <span class="perf-hint">Drag to look · C cycles Chase / Hood / Road / Orbit</span>
         </div>
+        <div class="menu-credit" data-el="dev-credit">Dev · <strong>Phoenix</strong></div>
         <div class="menu-bottom-right">
-          <button class="pill-btn" data-act="weather">Weather: ${this.settings.weather.toUpperCase()}</button>
-          <button class="pill-btn" data-act="tune">Tune car</button>
           <button class="pill-btn" data-act="stereo">USB Stereo · O</button>
           <button class="pill-btn" data-act="record"><span class="rec-dot"></span>Record run</button>
         </div>
@@ -191,7 +256,9 @@ export class MenuSystem {
 
     this.menuLayer.querySelector('[data-act="rally"]')?.addEventListener('click', () => this.cb.onStartMode('rally'));
     this.menuLayer.querySelector('[data-act="sprint"]')?.addEventListener('click', () => this.cb.onStartMode('sprint'));
-    this.menuLayer.querySelector('[data-act="settings"]')?.addEventListener('click', () => this.openModal('settings'));
+    this.menuLayer.querySelectorAll('[data-act="settings"]').forEach((el) =>
+      el.addEventListener('click', () => this.openModal('settings'))
+    );
     this.menuLayer.querySelector('[data-act="tune"]')?.addEventListener('click', () => this.openTuneModal());
     this.menuLayer.querySelector('[data-act="weather"]')?.addEventListener('click', () => {
       const order: WeatherMode[] = ['rain', 'foggy', 'snow', 'clear'];
@@ -204,12 +271,8 @@ export class MenuSystem {
     this.menuLayer.querySelector('[data-act="record"]')?.addEventListener('click', () => this.cb.onToggleRecord());
     this.menuLayer.querySelector('[data-act="fs"]')?.addEventListener('click', () => this.cb.onToggleFullscreen());
     this.menuLayer.querySelector('[data-act="name"]')?.addEventListener('click', () => {
-      const next = window.prompt('Driver name', this.settings.playerName);
-      if (next !== null && next.trim()) {
-        this.settings.playerName = next.trim().slice(0, 24);
-        this.cb.onSettingsChanged(this.settings);
-        this.renderMainMenu();
-      }
+      this.boardTab = 'players';
+      this.openModal('leaderboard');
     });
   }
 
@@ -272,40 +335,171 @@ export class MenuSystem {
       backdrop.querySelector('[data-act="retry"]')?.addEventListener('click', () => this.cb.onRestart());
       backdrop.querySelector('[data-act="menu"]')?.addEventListener('click', () => this.cb.onReturnToMenu());
     } else if (this.activeModal === 'leaderboard') {
-      const board = loadLeaderboard()
-        .filter((e) => e.mode === this.boardTab)
+      const q = this.boardSearch.trim().toLowerCase();
+      const players = loadPlayers()
+        .filter((p) => !q || p.name.toLowerCase().includes(q) || p.country.toLowerCase().includes(q))
+        .sort((a, b) => b.bestRallyMeters - a.bestRallyMeters || b.runsCount - a.runsCount || a.name.localeCompare(b.name));
+
+      const runs = loadLeaderboard()
+        .filter((e) => e.mode === this.boardTab && (!q || e.name.toLowerCase().includes(q) || e.country.toLowerCase().includes(q)))
         .sort((a, b) => (this.boardTab === 'rally' ? b.value - a.value : a.value - b.value));
 
-      const rows = board.length
-        ? board
-            .map(
-              (e, i) => `
+      const rows =
+        this.boardTab === 'players'
+          ? players.length
+            ? players
+                .map((p, i) => {
+                  const isActive = p.name.toLowerCase() === this.settings.playerName.toLowerCase();
+                  const bestTxt =
+                    p.bestRallyMeters > 0
+                      ? `${p.bestRallyMeters} m`
+                      : p.bestSprintMs
+                      ? formatTimeMs(p.bestSprintMs)
+                      : 'NEW';
+                  return `
+              <div class="board-row ${isActive ? 'is-active' : ''}" data-pick-player="${this.escapeHtml(p.name)}" data-pick-country="${this.escapeHtml(p.country)}" data-pick-color="${this.escapeHtml(p.carColor)}" title="Click to drive as ${this.escapeHtml(p.name)}">
+                <span class="board-rank">${i + 1}</span>
+                <span class="board-driver">
+                  <span class="board-swatch" style="background:${this.escapeHtml(p.carColor)}"></span>
+                  <span class="board-country">${this.escapeHtml(p.country)}</span>
+                  <span class="board-name">${this.escapeHtml(p.name)}</span>
+                </span>
+                <span class="board-meta">${p.runsCount}r · ${p.topSpeedKmh} km/h</span>
+                <span class="board-score">${bestTxt}</span>
+              </div>`;
+                })
+                .join('')
+            : `<div class="board-empty">No matching drivers registered yet.</div>`
+          : runs.length
+          ? runs
+              .map(
+                (e, i) => `
           <div class="board-row">
             <span class="board-rank">${i + 1}</span>
-            <span>${this.escapeHtml(e.name)}</span>
+            <span class="board-driver">
+              <span class="board-swatch" style="background:${this.escapeHtml(e.carColor || this.settings.tuning.carColor)}"></span>
+              <span class="board-country">${this.escapeHtml(e.country)}</span>
+              <span class="board-name">${this.escapeHtml(e.name)}</span>
+            </span>
+            <span class="board-meta">${e.topSpeedKmh ? `${e.topSpeedKmh} km/h` : e.date.slice(0, 10)}</span>
             <span class="board-score">${this.boardTab === 'rally' ? `${Math.floor(e.value)} m` : formatTimeMs(e.value)}</span>
           </div>`
-            )
-            .join('')
-        : `<div style="color:var(--text-muted);font-size:12px;padding:18px 0;text-align:center">No runs saved on this device yet.</div>`;
+              )
+              .join('')
+          : `<div class="board-empty">No runs saved for this mode yet.</div>`;
 
       backdrop.innerHTML = `
-        <div class="modal">
+        <div class="modal modal-wide">
           <div class="modal-header">
-            <div class="modal-title">Leaderboard · On device</div>
+            <div>
+              <div class="modal-title">Driver Leaderboard · ${players.length} Registered</div>
+              <div class="board-sub">On device · Static build (no cloud server) · Export/Import JSON to share rosters</div>
+            </div>
             <button class="text-btn" data-act="close">Done</button>
           </div>
+
+          <form class="driver-reg-form" data-el="reg-form">
+            <input class="board-input" type="text" maxlength="24" placeholder="Driver name" value="${this.escapeHtml(this.settings.playerName)}" data-el="reg-name" />
+            <input class="board-input board-cc" type="text" maxlength="2" placeholder="CC" value="${this.escapeHtml(this.settings.countryCode)}" data-el="reg-cc" />
+            <button class="primary-btn board-reg-btn" type="submit">Register / Switch</button>
+          </form>
+
           <div class="tabs">
+            <button class="tab-btn ${this.boardTab === 'players' ? 'active' : ''}" data-bt="players">Players (${players.length})</button>
             <button class="tab-btn ${this.boardTab === 'rally' ? 'active' : ''}" data-bt="rally">Endless rally</button>
             <button class="tab-btn ${this.boardTab === 'sprint' ? 'active' : ''}" data-bt="sprint">Sprint 2500 m</button>
           </div>
+
+          <input class="board-input board-search" type="search" placeholder="Filter by driver or country..." value="${this.escapeHtml(this.boardSearch)}" data-el="board-search" />
           <div class="board-list">${rows}</div>
+
+          <div class="board-footer">
+            <span class="board-status">${this.escapeHtml(this.boardStatus)}</span>
+            <div class="board-actions">
+              <button class="secondary-btn board-sm-btn" data-act="export-board">Export JSON</button>
+              <label class="secondary-btn board-sm-btn" style="display:inline-flex;align-items:center;justify-content:center;cursor:pointer">
+                Import JSON
+                <input type="file" accept=".json,application/json" style="display:none" data-el="import-board" />
+              </label>
+            </div>
+          </div>
         </div>
       `;
-      backdrop.querySelector('[data-act="close"]')?.addEventListener('click', () => this.openModal(this.returnModal));
+      backdrop.querySelector('[data-act="close"]')?.addEventListener('click', () => {
+        this.boardStatus = '';
+        this.openModal(this.returnModal);
+      });
       backdrop.querySelectorAll('[data-bt]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          this.boardTab = (btn as HTMLElement).dataset.bt as GameMode;
+          this.boardTab = (btn as HTMLElement).dataset.bt as 'players' | GameMode;
+          this.renderModal();
+        });
+      });
+      backdrop.querySelector('[data-el="reg-form"]')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const nameEl = backdrop.querySelector('[data-el="reg-name"]') as HTMLInputElement | null;
+        const ccEl = backdrop.querySelector('[data-el="reg-cc"]') as HTMLInputElement | null;
+        const nextName = nameEl?.value.trim().slice(0, 24) || 'Driver';
+        const nextCc = (ccEl?.value || 'XX').replace(/[^a-zA-Z]/g, '').slice(0, 2).toUpperCase() || 'XX';
+        const reg = upsertPlayer({
+          name: nextName,
+          country: nextCc,
+          carColor: this.settings.tuning.carColor,
+          carFinish: this.settings.tuning.carFinish,
+        });
+        this.settings.playerName = reg.name;
+        this.settings.countryCode = reg.country;
+        this.cb.onSettingsChanged(this.settings);
+        this.renderMainMenu();
+        this.boardStatus = `Registered & switched to ${reg.name} (${reg.country}).`;
+        this.boardTab = 'players';
+        this.renderModal();
+      });
+      backdrop.querySelector('[data-el="board-search"]')?.addEventListener('input', (e) => {
+        this.boardSearch = (e.target as HTMLInputElement).value;
+        this.renderModal();
+        const el = this.modalHost.querySelector('[data-el="board-search"]') as HTMLInputElement | null;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+      backdrop.querySelectorAll('[data-pick-player]').forEach((row) => {
+        row.addEventListener('click', () => {
+          const el = row as HTMLElement;
+          const pName = el.dataset.pickPlayer || 'Driver';
+          const pCc = el.dataset.pickCountry || 'XX';
+          const pCol = el.dataset.pickColor;
+          this.settings.playerName = pName;
+          this.settings.countryCode = pCc;
+          if (pCol) this.settings.tuning.carColor = pCol;
+          this.cb.onSettingsChanged(this.settings);
+          this.renderMainMenu();
+          this.boardStatus = `Active driver: ${pName}`;
+          this.renderModal();
+        });
+      });
+      backdrop.querySelector('[data-act="export-board"]')?.addEventListener('click', () => {
+        const blob = new Blob([exportLeaderboardJson()], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `rain-rally-leaderboard-${Date.now()}.json`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 2500);
+        this.boardStatus = 'Exported leaderboard JSON.';
+        this.renderModal();
+      });
+      backdrop.querySelector('[data-el="import-board"]')?.addEventListener('change', (e) => {
+        const file = (e.target as HTMLInputElement).files?.[0];
+        if (!file) return;
+        file.text().then((txt) => {
+          try {
+            const res = importLeaderboardJson(txt);
+            this.boardStatus = `Merged +${res.playersAdded} players, +${res.runsAdded} runs.`;
+          } catch {
+            this.boardStatus = 'Could not read that JSON file.';
+          }
           this.renderModal();
         });
       });
@@ -530,7 +724,7 @@ export class MenuSystem {
           <span>Accelerate / Brake / Reverse</span><code>W S · ↑ ↓</code>
           <span>Steer</span><code>A D · ← →</code>
           <span>Handbrake</span><code>Space</code>
-          <span>Switch camera (Cockpit / Chase / Hood / Orbit)</span><code>C</code>
+          <span>Switch camera (Chase / Hood / Road / Orbit)</span><code>C</code>
           <span>Cycle weather (Rain / Foggy / Snow / Clear)</span><code>G</code>
           <span>Wipers</span><code>E</code>
           <span>Headlights / High / Off</span><code>L</code>
@@ -596,6 +790,7 @@ export class MenuSystem {
           <button class="tab-btn ${this.settingsTab === 'seat' ? 'active' : ''}" data-tab="seat">Seat &amp; lens</button>
         </div>
         ${body}
+        <div class="modal-dev-credit">Developed by <strong>Phoenix</strong> · Rain Rally Night Ride</div>
       </div>
     `;
   }

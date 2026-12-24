@@ -67,8 +67,10 @@ const FINAL_DRIVE = 3.68;
 const MAX_RPM = 6800;
 const IDLE_RPM = 820;
 
-const SUSP_SPRING_K = 46.0;
-const SUSP_DAMP_C = 13.5; // Critically damped (ζ ≈ 1.0) — zero bouncy oscillation or shaking!
+// Taut tarmac-rally asymmetric coilover spring-damper tuning (ζ ≈ 0.87 — planted, crisp, zero boaty bobbing!)
+const SUSP_SPRING_K = 74.0;
+const SUSP_DAMP_BUMP = 16.4;
+const SUSP_DAMP_REBOUND = 13.0;
 
 function engineTorqueNm(rpm: number): number {
   const n = Math.max(0, Math.min(1, (rpm - IDLE_RPM) / (MAX_RPM - IDLE_RPM)));
@@ -80,9 +82,9 @@ function engineTorqueNm(rpm: number): number {
  * Pacejka Magic Formula lateral tire curve (tuned for progressive wet tarmac grip & predictable breakaway).
  */
 function pacejkaLat(slipAngleRad: number, mu: number): number {
-  const B = 8.4;
-  const C = 1.38;
-  const E = 0.24;
+  const B = 8.9;
+  const C = 1.35;
+  const E = 0.28;
   const Ba = B * slipAngleRad;
   return -mu * Math.sin(C * Math.atan(Ba - E * (Ba - Math.atan(Ba))));
 }
@@ -111,6 +113,9 @@ export class VehiclePhysics {
   private longG = 0;
   private smoothedGroundY = 0;
   private smoothedRoadPitch = 0;
+  private smoothedRoadRoll = 0;
+  private wheelCompVel = [0, 0, 0, 0];
+  private wheelSpinRates = [0, 0, 0, 0];
 
   private gear = 1;
   private rpm = IDLE_RPM;
@@ -198,6 +203,10 @@ export class VehiclePhysics {
     this.latG = 0; this.longG = 0;
     this.smoothedGroundY = 0;
     this.smoothedRoadPitch = 0;
+    this.smoothedRoadRoll = 0;
+    this.wheelCompVel = [0, 0, 0, 0];
+    this.wheelSpinRates = [0, 0, 0, 0];
+    for (const w of this.wheels) { w.compression = 0; w.spinAngle = 0; w.steerAngle = 0; w.slipRatio = 0; }
     this.gear = 1;
     this.rpm = IDLE_RPM;
     this.shiftCooldown = 0;
@@ -265,11 +274,11 @@ export class VehiclePhysics {
         bank: sp.bank,
       };
     }
-    // Real embankment / ditch terrain surface outside tarmac — tire sits ON soil, NEVER sinks into hill!
+    // Real embankment / ditch terrain surface matching EXACT curve-clamped terrain mesh — tire sits ON soil!
     const side: -1 | 1 = proj.lateral >= 0 ? 1 : -1;
-    const terrOff = getTerrainHeightOffset(sp.s, absLat, side);
-    const roughBump = (Math.sin(wx * 2.1 + wz * 1.4) * 0.025 + Math.cos(wx * 4.3 - wz * 3.1) * 0.015) *
-      Math.min(1, (absLat - ROAD_HALF_WIDTH) / 2.2);
+    const terrOff = getTerrainHeightOffset(sp.s, absLat, side, sp.curvature);
+    const roughBump = (Math.sin(wx * 2.1 + wz * 1.4) * 0.042 + Math.cos(wx * 4.3 - wz * 3.1) * 0.024) *
+      Math.min(1, (absLat - ROAD_HALF_WIDTH) / 2.0);
     return {
       y: sp.y + terrOff + roughBump,
       puddle: 0,
@@ -410,21 +419,24 @@ export class VehiclePhysics {
     const fzFront = Math.max(1600, fzFrontStatic - longTransfer);
     const fzRear = Math.max(1400, fzRearStatic + longTransfer);
 
-    // Transmission & LT1 V8 drivetrain (smooth dead-stop before engaging Reverse!)
+    // Transmission & LT1 V8 drivetrain (fast crisp reverse engagement — zero sluggish wait!)
     this.shiftCooldown = Math.max(0, this.shiftCooldown - dt);
-    if (input.brake > 0.25 && Math.abs(vFwd) < 0.45 && input.throttle < 0.12) {
+    if (input.brake > 0.2 && Math.abs(vFwd) < 0.6 && input.throttle < 0.12 && input.handbrake < 0.1) {
       this.brakeStopHold += dt;
-    } else if (vFwd > 0.8 || input.throttle > 0.15 || input.brake < 0.12) {
+    } else if (vFwd > 0.8 || input.throttle > 0.15 || input.brake < 0.1 || input.handbrake > 0.1) {
       this.brakeStopHold = 0;
     }
-    const wantReverse = (this.gear === -1 && input.brake > 0.1 && input.throttle < 0.12) || (input.brake > 0.25 && Math.abs(vFwd) < 0.45 && this.brakeStopHold > 0.22);
+    const wantReverse =
+      input.handbrake < 0.1 &&
+      ((this.gear === -1 && input.brake > 0.08 && input.throttle < 0.12) ||
+        (input.brake > 0.2 && Math.abs(vFwd) < 0.6 && this.brakeStopHold > 0.07));
     let wheelDriveForce = 0;
 
     if (wantReverse) {
       this.gear = -1;
-      wheelDriveForce = -input.brake * 5200;
-      const targetRpm = IDLE_RPM + Math.abs(vFwd) * 260 + input.brake * 780;
-      this.rpm += (Math.min(4400, targetRpm) - this.rpm) * (1 - Math.exp(-10 * dt));
+      wheelDriveForce = -input.brake * 10800;
+      const targetRpm = IDLE_RPM + Math.abs(vFwd) * 260 + input.brake * 980;
+      this.rpm += (Math.min(4800, targetRpm) - this.rpm) * (1 - Math.exp(-12 * dt));
     } else {
       if (this.gear === -1 && (input.throttle > 0.1 || vFwd > -0.25)) this.gear = 1;
       if (this.gear <= 0) this.gear = 1;
@@ -484,7 +496,11 @@ export class VehiclePhysics {
     }
     const hbLock = input.handbrake > 0.1;
     if (hbLock) {
-      fBrakeRear += input.handbrake * 12400;
+      // Space handbrake bites hard to stop decisively (never triggers reverse!)
+      // Straight-line stops blend subtle front stabilizer drag; steering kicks rear loose smoothly.
+      const straightStop = Math.max(0, 1 - Math.abs(input.steer) * 2.5);
+      fBrakeRear += input.handbrake * 18500;
+      fBrakeFront += input.handbrake * 9200 * straightStop;
     }
 
     // Smooth road slope tracking + zero-chatter tanh friction forces
@@ -503,7 +519,7 @@ export class VehiclePhysics {
     const frontDriveShare = this.drivetrain === 'awd' ? wheelDriveForce * 0.35 : 0;
     const rearDriveShare = this.drivetrain === 'awd' ? wheelDriveForce * 0.65 : wheelDriveForce;
     const fxRearRaw = rearDriveShare - vSignSmooth * (fBrakeRear + engineBrake);
-    const fxRearLimit = muBrake * fzRear * (hbLock ? 0.54 : 1.08);
+    const fxRearLimit = muBrake * fzRear * (hbLock ? 0.94 : 1.08);
     const fxRear = Math.max(-fxRearLimit, Math.min(fxRearLimit, fxRearRaw));
     const fxFrontRaw = frontDriveShare - vSignSmooth * fBrakeFront;
     const fxFrontLimit = muBrake * fzFront;
@@ -543,10 +559,11 @@ export class VehiclePhysics {
     this.yawRate += ((yawTorque / INERTIA_Y) - this.yawRate * yawDamp) * dt;
     this.yawRate = Math.max(-2.4, Math.min(2.4, this.yawRate));
 
-    // Rock-solid dead-stop threshold when stopped or gently braking past zero (zero creep/tremor!)
-    const brakeStop = !wantReverse && input.brake > 0.05 && input.throttle < 0.05 && Math.abs(newVFwd) < 0.28;
+    // Rock-solid dead-stop threshold when stopped or braking past zero (Space handbrake clamps straight to 0!)
+    const brakeStop = (!wantReverse && input.brake > 0.05 && input.throttle < 0.05 && Math.abs(newVFwd) < 0.35) ||
+      (hbLock && Math.abs(newVFwd) < 0.65 && input.throttle < 0.2);
     const idleStop = Math.abs(newVFwd) < 0.16 && input.throttle < 0.05 && input.brake < 0.05;
-    const fVFwd = brakeStop || idleStop ? 0 : Math.max(-18, Math.min(76, newVFwd));
+    const fVFwd = brakeStop || idleStop ? 0 : Math.max(-25, Math.min(76, newVFwd));
     // Strong lateral damping when driving straight without handbrake kills spurious side-sliding
     const latKill = !hbLock && Math.abs(input.steer) < 0.06 && Math.abs(newVLat) < 0.45 ? Math.exp(-8 * dt) : 1.0;
     const fVLat = Math.abs(fVFwd) < 0.28 && Math.abs(newVLat) < 0.32 ? 0 : Math.max(-22, Math.min(22, newVLat * latKill));
@@ -569,23 +586,39 @@ export class VehiclePhysics {
     this.pos.x += this.vel.x * dt;
     this.pos.z += this.vel.z * dt;
 
-    // Exponentially smoothed road elevation + critically damped suspension (zero bob/shake!)
-    const gCenter = this.sampleGroundHeight(track, this.pos.x, this.pos.z);
-    this.smoothedGroundY += (gCenter.y - this.smoothedGroundY) * (1 - Math.exp(-16 * dt));
+    // Exact 4-corner terrain plane sampling so off-road slopes tilt the chassis ONTO the hillside (never inside it!)
+    const gFL = this.sampleGroundHeight(track, this.pos.x + nrX * -HALF_TRACK + nfX * LF, this.pos.z + nrZ * -HALF_TRACK + nfZ * LF);
+    const gFR = this.sampleGroundHeight(track, this.pos.x + nrX * HALF_TRACK + nfX * LF, this.pos.z + nrZ * HALF_TRACK + nfZ * LF);
+    const gRL = this.sampleGroundHeight(track, this.pos.x + nrX * -HALF_TRACK - nfX * LR, this.pos.z + nrZ * -HALF_TRACK - nfZ * LR);
+    const gRR = this.sampleGroundHeight(track, this.pos.x + nrX * HALF_TRACK - nfX * LR, this.pos.z + nrZ * HALF_TRACK - nfZ * LR);
+    const avgCornerY = (gFL.y + gFR.y + gRL.y + gRR.y) * 0.25;
+    const roadPitchPlane = Math.atan2((gFL.y + gFR.y) * 0.5 - (gRL.y + gRR.y) * 0.5, WHEELBASE);
+    // In Three.js right-handed space, right (+X) higher than left (-X) gives +roll (Z rotation)
+    const roadRollPlane = Math.atan2((gFR.y + gRR.y) * 0.5 - (gFL.y + gRL.y) * 0.5, HALF_TRACK * 2);
+
+    this.smoothedGroundY += (avgCornerY - this.smoothedGroundY) * (1 - Math.exp(-22 * dt));
+    this.smoothedRoadPitch += (roadPitchPlane - this.smoothedRoadPitch) * (1 - Math.exp(-16 * dt));
+    this.smoothedRoadRoll += (roadRollPlane - this.smoothedRoadRoll) * (1 - Math.exp(-16 * dt));
     this.pos.y = this.smoothedGroundY;
 
-    const targetPitch = this.smoothedRoadPitch + this.longG * 0.032;
-    const targetRoll = this.latG * 0.030 + gCenter.bank * 0.80;
-    this.pitchVel += ((targetPitch - this.pitch) * SUSP_SPRING_K - this.pitchVel * SUSP_DAMP_C) * dt;
+    // Composed tarmac-rally asymmetric coilover weight transfer:
+    // Subtle crisp squat on throttle (+longG) / nose-dive on brake (-longG) without exaggerated boaty dipping!
+    const targetPitch = this.smoothedRoadPitch + Math.max(-0.022, Math.min(0.022, this.longG * 0.015));
+    const targetRoll = this.smoothedRoadRoll + Math.max(-0.026, Math.min(0.026, this.latG * 0.019));
+    const pitchDamp = (targetPitch - this.pitch) * this.pitchVel < 0 ? SUSP_DAMP_REBOUND : SUSP_DAMP_BUMP;
+    const rollDamp = (targetRoll - this.roll) * this.rollVel < 0 ? SUSP_DAMP_REBOUND : SUSP_DAMP_BUMP;
+    this.pitchVel += ((targetPitch - this.pitch) * SUSP_SPRING_K - this.pitchVel * pitchDamp) * dt;
     this.pitch += this.pitchVel * dt;
-    this.rollVel += ((targetRoll - this.roll) * SUSP_SPRING_K - this.rollVel * SUSP_DAMP_C) * dt;
+    this.rollVel += ((targetRoll - this.roll) * SUSP_SPRING_K - this.rollVel * rollDamp) * dt;
     this.roll += this.rollVel * dt;
 
-    const targetHeave = Math.max(-0.022, Math.min(0.022, (gCenter.y - this.smoothedGroundY) * 0.5));
-    this.heaveVel += ((targetHeave - this.heave) * 58 - this.heaveVel * 15) * dt;
+    // Subtle micro-bump chassis heave
+    const bumpExc = Math.max(-0.024, Math.min(0.024, (avgCornerY - this.smoothedGroundY) * 0.65));
+    const targetHeave = bumpExc - Math.abs(this.longG) * 0.0025;
+    this.heaveVel += ((targetHeave - this.heave) * 76 - this.heaveVel * 14.5) * dt;
     this.heave += this.heaveVel * dt;
 
-    // Solid roadside obstacle collisions with glancing spinout torque
+    // Solid roadside obstacle & highway guardrail collisions (abrupt hard stop on barriers — ZERO phasing!)
     const carRadius = 1.02;
     let collided = false;
     let hitType = '';
@@ -599,16 +632,38 @@ export class VehiclePhysics {
         const d = Math.max(0.001, Math.sqrt(d2));
         const nx = dx / d;
         const nz = dz / d;
-        this.pos.x += nx * (minDist - d);
-        this.pos.z += nz * (minDist - d);
+        this.pos.x += nx * (minDist - d + 0.03);
+        this.pos.z += nz * (minDist - d + 0.03);
 
         const impactSpeed = Math.hypot(this.vel.x, this.vel.z);
         const vn = this.vel.x * nx + this.vel.z * nz;
+        if (obs.kind === 'rail') {
+          // Steep barrier impact checks the car abruptly; glancing scrape rebounds firmly and kills momentum!
+          const hitCos = impactSpeed > 0.2 ? Math.abs(vn) / impactSpeed : 1;
+          if (vn < 0) {
+            const bounce = hitCos > 0.45 ? 1.28 : 1.20;
+            this.vel.x -= bounce * vn * nx;
+            this.vel.z -= bounce * vn * nz;
+          }
+          const damp = hitCos > 0.45 ? 0.30 : 0.52;
+          this.vel.x *= damp;
+          this.vel.z *= damp;
+          const sideHit = nx * nrX + nz * nrZ;
+          this.yawRate = this.yawRate * 0.35 + sideHit * Math.min(1.6, impactSpeed * 0.14);
+          // Crisp chassis jolt pitch/roll reaction
+          this.pitchVel -= Math.min(0.65, impactSpeed * 0.035);
+          this.rollVel += sideHit * Math.min(0.85, impactSpeed * 0.045);
+          collided = true;
+          hitType = 'HIT GUARDRAIL';
+          if (impactSpeed > 1.8) this.onImpact(Math.min(1, impactSpeed / 18), hitType);
+          break;
+        }
+
         if (vn < 0) {
           this.vel.x -= 1.32 * vn * nx;
           this.vel.z -= 1.32 * vn * nz;
-          this.vel.x *= 0.44;
-          this.vel.z *= 0.44;
+          this.vel.x *= 0.38;
+          this.vel.z *= 0.38;
           const sideHit = nx * nrX + nz * nrZ;
           this.yawRate += sideHit * Math.min(1.5, impactSpeed * 0.11);
         }
@@ -619,13 +674,40 @@ export class VehiclePhysics {
       }
     }
 
+    // Hard mathematical clamp along active outer-curve W-beam guardrails (prevents high-speed tunneling!)
+    if (Math.abs(sp.curvature) > 0.0072) {
+      const railSide = sp.curvature > 0 ? 1 : -1;
+      const railEdgeLat = ROAD_HALF_WIDTH + 0.68 - 0.34 - carRadius; // ~3.67m
+      if (lateral * railSide > railEdgeLat) {
+        this.pos.x = sp.x + sp.rx * railSide * railEdgeLat;
+        this.pos.z = sp.z + sp.rz * railSide * railEdgeLat;
+        const nOutX = -sp.rx * railSide;
+        const nOutZ = -sp.rz * railSide;
+        const impactSpeed = Math.hypot(this.vel.x, this.vel.z);
+        const vn = this.vel.x * nOutX + this.vel.z * nOutZ;
+        if (vn < 0) {
+          const hitCos = impactSpeed > 0.2 ? Math.abs(vn) / impactSpeed : 1;
+          this.vel.x -= 1.24 * vn * nOutX;
+          this.vel.z -= 1.24 * vn * nOutZ;
+          const damp = hitCos > 0.45 ? 0.30 : 0.54;
+          this.vel.x *= damp;
+          this.vel.z *= damp;
+          this.pitchVel -= Math.min(0.6, impactSpeed * 0.03);
+          this.yawRate *= 0.35;
+          if (impactSpeed > 1.8) this.onImpact(Math.min(1, impactSpeed / 18), 'HIT GUARDRAIL');
+        }
+        collided = true;
+        hitType = 'HIT GUARDRAIL';
+      }
+    }
+
     const maxLatBound = ROAD_HALF_WIDTH + SHOULDER_WIDTH + 3.0;
     if (Math.abs(lateral) > maxLatBound) {
       const sign = Math.sign(lateral);
       this.pos.x = sp.x + sp.rx * sign * maxLatBound;
       this.pos.z = sp.z + sp.rz * sign * maxLatBound;
-      this.vel.x *= 0.48;
-      this.vel.z *= 0.48;
+      this.vel.x *= 0.42;
+      this.vel.z *= 0.42;
       collided = true;
       hitType = 'HIT A TREE';
     }
@@ -649,22 +731,28 @@ export class VehiclePhysics {
       if (speedKmh < 12) this.driftDistanceM = 0;
     }
 
-    const wDamp = 1 - Math.exp(-16 * dt);
-    this.wheelSpin -= (fVFwd / WHEEL_RADIUS) * dt;
+    // Independent 4-corner spring-damper wheel articulation & realistic brake-lock / wheelspin rotation!
+    const cornerGrounds = [gFL, gFR, gRL, gRR];
     for (let i = 0; i < this.wheels.length; i++) {
       const w = this.wheels[i];
-      w.spinAngle = this.wheelSpin;
+      const baseOmega = -fVFwd / WHEEL_RADIUS;
+      let targetOmega = baseOmega;
+      if (hbLock && !w.isFront) targetOmega = 0; // rear handbrake locks rear tires visually!
+      else if (this.absActive && input.brake > 0.45) targetOmega = baseOmega * 0.68;
+      else if (input.throttle > 0.65 && !w.isFront && speedKmh < 40 && this.drivetrain === 'rwd') targetOmega = baseOmega * 1.28;
+      this.wheelSpinRates[i] += (targetOmega - this.wheelSpinRates[i]) * (1 - Math.exp(-18 * dt));
+      w.spinAngle += this.wheelSpinRates[i] * dt;
       w.steerAngle = w.isFront ? this.steerAngle : 0;
+
       const sx = w.isLeft ? -HALF_TRACK : HALF_TRACK;
       const sz = w.isFront ? -LF : LR;
-      const wx = this.pos.x + nrX * sx - nfX * sz;
-      const wz = this.pos.z + nrZ * sx - nfZ * sz;
-      const wg = this.sampleGroundHeight(track, wx, wz);
+      const wg = cornerGrounds[i];
       const bodyCornerY = this.pos.y + this.heave - sz * Math.sin(this.pitch) + sx * Math.sin(this.roll);
-      const targetComp = Math.max(-0.04, Math.min(0.058, (wg.y - bodyCornerY) * 0.65));
-      w.compression += (targetComp - w.compression) * wDamp;
+      const targetComp = Math.max(-0.085, Math.min(0.105, wg.y - bodyCornerY));
+      this.wheelCompVel[i] += ((targetComp - w.compression) * 92 - this.wheelCompVel[i] * 11.5) * dt;
+      w.compression = Math.max(-0.09, Math.min(0.11, w.compression + this.wheelCompVel[i] * dt));
       w.slipRatio = w.isFront ? frontLongFrac : rearLongFrac;
-      w.grounded = true;
+      w.grounded = wg.y - bodyCornerY > -0.14;
     }
   }
 

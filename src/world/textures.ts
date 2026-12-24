@@ -173,31 +173,32 @@ export function createAsphaltPbr(): PbrTextureSet {
       const edgeDist = Math.min(u, 1 - u);
       const gravelVerge = Math.max(0, Math.min(1, (0.088 - edgeDist) / 0.068));
 
-      // Dark crushed basalt/granite asphalt with distinct crisp light & dark aggregate stones
-      let base = 26 + macro * 13 + (med - 0.5) * 16 + (fine - 0.5) * 20 + (grit - 0.5) * 18;
-      if (stoneA > 0.74) base += 18 + (stoneA - 0.74) * 95;
-      else if (stoneA < 0.22) base -= 9;
-      if (stoneB > 0.80) base += 16;
-      base *= 1.0 - rut * 0.18;
+      // Dark crushed basalt/slate wet asphalt — fine tactile grain without distracting high-contrast pepper noise
+      let base = 19 + macro * 10 + (med - 0.5) * 12 + (fine - 0.5) * 13 + (grit - 0.5) * 11;
+      if (stoneA > 0.78) base += 10 + (stoneA - 0.78) * 52;
+      else if (stoneA < 0.22) base -= 5;
+      if (stoneB > 0.84) base += 8;
+      base *= 1.0 - rut * 0.22;
 
-      let r = base * 0.96;
+      let r = base * 0.94;
       let g = base * 0.98;
-      let b = base * 1.02;
+      let b = base * 1.05;
 
       // Loose crushed gravel shoulder edge bleeding naturally into paved road margins
       if (gravelVerge > 0) {
-        const gTone = 34 + stoneA * 30 + (grit - 0.5) * 22 + med * 14;
-        r = r * (1 - gravelVerge * 0.85) + (gTone * 1.02) * (gravelVerge * 0.85);
-        g = g * (1 - gravelVerge * 0.85) + (gTone * 0.98) * (gravelVerge * 0.85);
-        b = b * (1 - gravelVerge * 0.85) + (gTone * 0.90) * (gravelVerge * 0.85);
-        height[idx] = Math.min(1.0, height[idx] + gravelVerge * stoneA * 0.35);
+        const gTone = 27 + stoneA * 22 + (grit - 0.5) * 15 + med * 10;
+        r = r * (1 - gravelVerge * 0.88) + (gTone * 1.03) * (gravelVerge * 0.88);
+        g = g * (1 - gravelVerge * 0.88) + (gTone * 0.98) * (gravelVerge * 0.88);
+        b = b * (1 - gravelVerge * 0.88) + (gTone * 0.90) * (gravelVerge * 0.88);
+        height[idx] = Math.min(1.0, height[idx] + gravelVerge * stoneA * 0.30);
       }
 
-      // Strictly matte gritty tarmac (0.84-0.96); only slightly compacted in wheel ruts (0.68-0.78).
-      // Smooth mirror water lives ONLY inside the shader's localized puddle basins!
-      let rv = 0.89 - rut * 0.13 + (grit - 0.5) * 0.08 + gravelVerge * 0.06;
-      if (stoneA > 0.78) rv -= 0.05; // tiny glint flecks on exposed quartz facets only
-      rv = Math.max(0.66, Math.min(0.97, rv));
+      // Varied damp asphalt roughness: compacted wheel ruts stay subtly smoother (0.56-0.66),
+      // surrounding tarmac stays diffuse (0.76-0.88), gravel verges matte (0.90-0.97).
+      // Smooth mirror water lives ONLY inside the shader's scattered shallow puddle basins!
+      let rv = 0.84 - rut * 0.24 + (macro - 0.5) * 0.08 + (grit - 0.5) * 0.06 + gravelVerge * 0.11;
+      if (stoneA > 0.80) rv -= 0.04;
+      rv = Math.max(0.54, Math.min(0.97, rv));
       rough[idx] = rv;
 
       dd[o] = Math.max(0, Math.min(255, Math.round(r)));
@@ -228,21 +229,21 @@ export function createAsphaltPbr(): PbrTextureSet {
     dCtx.stroke();
   }
 
-  // Weathered chipped European lane paint (strictly matte!)
+  // Weathered yet high-speed-readable European lane markings (matte paint, subtle aggregate wear)
   const paintLine = (x: number, y: number, w: number, h: number, alpha: number) => {
-    dCtx.fillStyle = `rgba(176, 178, 170, ${alpha})`;
+    dCtx.fillStyle = `rgba(196, 198, 190, ${alpha})`;
     dCtx.fillRect(x, y, w, h);
-    for (let i = 0; i < 64; i++) {
+    for (let i = 0; i < 42; i++) {
       const gx = x + hash2(i, Math.round(y), 256, 303) * w;
       const gy = y + hash2(i, Math.round(x), 256, 311) * h;
-      dCtx.fillStyle = `rgba(28, 31, 35, ${0.35 + hash2(i, i, 64, 17) * 0.55})`;
-      dCtx.fillRect(gx, gy, 2 + (i % 4), 2 + (i % 5));
+      dCtx.fillStyle = `rgba(20, 23, 28, ${0.28 + hash2(i, i, 64, 17) * 0.44})`;
+      dCtx.fillRect(gx, gy, 2 + (i % 3), 2 + (i % 4));
     }
   };
-  paintLine(size * 0.088, 0, 9, size, 0.52);
-  paintLine(size * 0.903, 0, 9, size, 0.52);
-  for (let y = 32; y < size; y += 256) {
-    paintLine(size * 0.493, y, 12, 108, 0.58);
+  paintLine(size * 0.088, 0, 11, size, 0.72);
+  paintLine(size * 0.901, 0, 11, size, 0.72);
+  for (let y = 24; y < size; y += 256) {
+    paintLine(size * 0.492, y, 14, 132, 0.76);
   }
 
   const map = new THREE.CanvasTexture(dc);
@@ -251,7 +252,7 @@ export function createAsphaltPbr(): PbrTextureSet {
   map.anisotropy = 8;
 
   const roughnessMap = arrayToHalfFloatRoughnessTexture(rough, size, 8);
-  const normalMap = heightToHalfFloatNormalTexture(height, size, 3.85, 8);
+  const normalMap = heightToHalfFloatNormalTexture(height, size, 3.2, 8);
   return { map, roughnessMap, normalMap };
 }
 
@@ -271,52 +272,77 @@ export function createForestFloorPbr(): PbrTextureSet {
       const u = x / size;
       const idx = y * size + x;
       const o = idx * 4;
-      const n1 = fbmTile(u, v, 8, 4, 101);
-      const n2 = fbmTile(u, v, 32, 2, 139);
+      const nMacro = fbmTile(u, v, 5, 4, 101);
+      const nClump = fbmTile(u, v, 14, 3, 127);
+      const nFine = fbmTile(u, v, 40, 2, 139);
       const grit = hash2(x, y, size, 173);
-      height[idx] = n1 * 0.5 + n2 * 0.35 + grit * 0.15;
+      // Damp rich loam with clumped humus, pebble pits & dark saturated rain patches
+      const pebble = nFine > 0.71 ? (nFine - 0.71) * 2.1 : 0;
+      const puddleLo = Math.max(0, Math.min(1, (0.38 - nMacro) * 3.1));
+      height[idx] = nMacro * 0.36 + nClump * 0.34 + nFine * 0.18 + grit * 0.12 + pebble * 0.18;
 
-      const moss = Math.max(0, Math.min(1, (n1 - 0.44) * 2.2));
-      const r = (22 + n2 * 14 + grit * 8) * (1 - moss) + (16 + n2 * 10) * moss;
-      const g = (19 + n2 * 12 + grit * 7) * (1 - moss) + (28 + n2 * 16) * moss;
-      const b = (15 + n2 * 9 + grit * 5) * (1 - moss) + (15 + n2 * 8) * moss;
+      const moss = Math.max(0, Math.min(1, (nMacro - 0.48) * 2.8)) * (0.55 + nClump * 0.45);
+      const mudDark = 1.0 - puddleLo * 0.34;
+      const soilR = (31 + nClump * 24 + grit * 9 + pebble * 22) * mudDark;
+      const soilG = (23 + nClump * 17 + grit * 7 + pebble * 18) * mudDark;
+      const soilB = (16 + nClump * 11 + grit * 6 + pebble * 16) * mudDark;
 
-      dImg.data[o] = Math.round(r);
-      dImg.data[o + 1] = Math.round(g);
-      dImg.data[o + 2] = Math.round(b);
+      const mossR = 16 + nFine * 14;
+      const mossG = 35 + nFine * 22;
+      const mossB = 18 + nFine * 11;
+
+      dImg.data[o] = Math.min(255, Math.round(soilR * (1 - moss) + mossR * moss));
+      dImg.data[o + 1] = Math.min(255, Math.round(soilG * (1 - moss) + mossG * moss));
+      dImg.data[o + 2] = Math.min(255, Math.round(soilB * (1 - moss) + mossB * moss));
       dImg.data[o + 3] = 255;
 
-      rough[idx] = 0.84 + (1 - n1) * 0.13;
+      rough[idx] = Math.max(0.46, 0.94 - puddleLo * 0.38 - pebble * 0.14 - nFine * 0.05);
     }
   }
   dCtx.putImageData(dImg, 0, 0);
 
-  for (let i = 0; i < 1600; i++) {
+  // Scattered damp pebbles, roots & small stones
+  for (let i = 0; i < 420; i++) {
+    const px = hash2(i, 4, 1024, 59) * size;
+    const py = hash2(i, 5, 1024, 67) * size;
+    const pr = 1.4 + hash2(i, 6, 1024, 73) * 3.8;
+    const shade = 34 + Math.round(hash2(i, 7, 1024, 83) * 38);
+    dCtx.fillStyle = `rgba(${shade}, ${shade - 2}, ${shade - 4}, 0.62)`;
+    dCtx.beginPath();
+    dCtx.ellipse(px, py, pr, pr * 0.72, hash2(i, 8, 1024, 97) * Math.PI, 0, Math.PI * 2);
+    dCtx.fill();
+  }
+
+  // Layered fallen pine needles, dead russet twigs & moss sprigs
+  for (let i = 0; i < 2400; i++) {
     const x = hash2(i, 1, 1024, 19) * size;
     const y = hash2(i, 2, 1024, 29) * size;
     const a = hash2(i, 3, 1024, 37) * Math.PI;
-    dCtx.strokeStyle = i % 2 === 0 ? 'rgba(48, 32, 20, 0.52)' : 'rgba(26, 38, 22, 0.50)';
-    dCtx.lineWidth = 1.25;
+    const len = 7 + hash2(i, 9, 1024, 43) * 11;
+    const kind = i % 3;
+    dCtx.strokeStyle =
+      kind === 0 ? 'rgba(66, 40, 22, 0.56)' : kind === 1 ? 'rgba(26, 46, 23, 0.52)' : 'rgba(54, 44, 26, 0.44)';
+    dCtx.lineWidth = kind === 2 ? 1.8 : 1.15;
     dCtx.beginPath();
     dCtx.moveTo(x, y);
-    dCtx.lineTo(x + Math.cos(a) * 9, y + Math.sin(a) * 9);
+    dCtx.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len);
     dCtx.stroke();
   }
 
   const map = new THREE.CanvasTexture(dc);
   map.wrapS = map.wrapT = THREE.RepeatWrapping;
   map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 4;
+  map.anisotropy = 8;
 
   return {
     map,
-    roughnessMap: arrayToHalfFloatRoughnessTexture(rough, size, 4),
-    normalMap: heightToHalfFloatNormalTexture(height, size, 3.0, 4),
+    roughnessMap: arrayToHalfFloatRoughnessTexture(rough, size, 8),
+    normalMap: heightToHalfFloatNormalTexture(height, size, 4.4, 8),
   };
 }
 
 /**
- * 512x512 furrowed dark wet boreal spruce/pine bark PBR (16-bit normal/roughness).
+ * 512x512 deeply furrowed wet boreal spruce/pine bark PBR (16-bit normal/roughness).
  */
 export function createBarkPbr(): PbrTextureSet {
   const size = 512;
@@ -331,27 +357,79 @@ export function createBarkPbr(): PbrTextureSet {
       const u = x / size;
       const idx = y * size + x;
       const o = idx * 4;
-      // Deep vertical furrowed pine bark plates with scaly horizontal cracks & dark wet fissures
-      const warp = fbmTile(u, v, 8, 3, 211) * 0.14;
-      const furrow = Math.abs(Math.sin((u + warp) * Math.PI * 14.0));
-      const plateNoise = fbmTile(u * 2.2, v * 0.65, 16, 4, 233);
-      const scaleBreak = fbmTile(u * 1.4, v * 3.8, 12, 2, 257);
-      const fine = fbmTile(u, v, 48, 2, 271);
-      const plate = Math.pow(Math.max(0.05, plateNoise * 0.65 + furrow * 0.35), 1.35) * (0.72 + scaleBreak * 0.28);
-      height[idx] = plate * 0.80 + fine * 0.20;
+      // Deep vertical furrowed pine bark plates with scaly horizontal cracks, dark wet fissures & moss patches
+      const warp = fbmTile(u, v, 8, 3, 211) * 0.16;
+      const furrowA = Math.abs(Math.sin((u + warp) * Math.PI * 16.0));
+      const furrowB = Math.abs(Math.sin((u * 1.3 - warp * 0.6) * Math.PI * 9.0));
+      const furrow = furrowA * 0.68 + furrowB * 0.32;
+      const plateNoise = fbmTile(u * 2.4, v * 0.55, 16, 4, 233);
+      const scaleBreak = Math.abs(Math.sin((v * 7.5 + plateNoise * 2.4) * Math.PI));
+      const fine = fbmTile(u, v, 56, 2, 271);
+      const plate = Math.pow(Math.max(0.03, plateNoise * 0.52 + furrow * 0.48), 1.48) * (0.64 + scaleBreak * 0.36);
+      const crackAO = Math.min(1.0, 0.22 + plate * 1.05);
+      height[idx] = plate * 0.82 + fine * 0.18;
 
-      const rainStreak = Math.max(0, fbmTile(u * 3.0, v * 0.25, 8, 2, 293) - 0.56) * 2.2;
-      const moss = Math.max(0, (fbmTile(u, v, 6, 3, 307) - 0.58) * 2.4);
-      const baseR = 20 + plate * 38;
-      const baseG = 15 + plate * 27;
-      const baseB = 12 + plate * 20;
+      const rainStreak = Math.max(0, fbmTile(u * 3.4, v * 0.22, 8, 2, 293) - 0.52) * 2.3;
+      const moss = Math.max(0, (fbmTile(u, v, 5, 3, 307) - 0.54) * 2.6) * crackAO;
+      const lichen = Math.max(0, (fbmTile(u + 0.3, v + 0.2, 12, 2, 317) - 0.68) * 3.2) * plate;
+      const baseR = (22 + plate * 48) * crackAO;
+      const baseG = (16 + plate * 34) * crackAO;
+      const baseB = (12 + plate * 24) * crackAO;
       const wetDark = 1.0 - rainStreak * 0.36;
-      dImg.data[o] = Math.round((baseR * wetDark) * (1 - moss) + 26 * moss);
-      dImg.data[o + 1] = Math.round((baseG * wetDark) * (1 - moss) + 42 * moss);
-      dImg.data[o + 2] = Math.round((baseB * wetDark) * (1 - moss) + 24 * moss);
+      const rr = (baseR * wetDark) * (1 - moss) + 26 * moss + lichen * 48;
+      const gg = (baseG * wetDark) * (1 - moss) + 48 * moss + lichen * 54;
+      const bb = (baseB * wetDark) * (1 - moss) + 24 * moss + lichen * 42;
+      dImg.data[o] = Math.min(255, Math.round(rr));
+      dImg.data[o + 1] = Math.min(255, Math.round(gg));
+      dImg.data[o + 2] = Math.min(255, Math.round(bb));
       dImg.data[o + 3] = 255;
 
-      rough[idx] = Math.max(0.46, 0.84 + (1 - plate) * 0.14 - rainStreak * 0.32);
+      rough[idx] = Math.max(0.68, 0.90 + (1 - plate) * 0.09 - rainStreak * 0.16);
+    }
+  }
+  dCtx.putImageData(dImg, 0, 0);
+
+  const map = new THREE.CanvasTexture(dc);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 8;
+  return {
+    map,
+    roughnessMap: arrayToHalfFloatRoughnessTexture(rough, size, 8),
+    normalMap: heightToHalfFloatNormalTexture(height, size, 6.4, 8),
+  };
+}
+
+/**
+ * 256x256 mottled wet forest granite & lichen rock PBR (16-bit normal/roughness, matte 0.86-0.97).
+ */
+export function createRockPbr(): PbrTextureSet {
+  const size = 256;
+  const [dc, dCtx] = makeCanvas(size, size);
+  const dImg = dCtx.createImageData(size, size);
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const idx = y * size + x;
+      const o = idx * 4;
+      const strata = fbmTile(u, v, 6, 4, 353);
+      const chip = fbmTile(u, v, 20, 3, 389);
+      const speck = hash2(x, y, size, 401);
+      const h = strata * 0.48 + chip * 0.36 + speck * 0.16;
+      height[idx] = h;
+
+      const lichen = Math.max(0, (strata - 0.56) * 2.4);
+      const shade = 26 + h * 34;
+      dImg.data[o] = Math.round(shade * 0.96 * (1 - lichen) + 34 * lichen);
+      dImg.data[o + 1] = Math.round(shade * 1.00 * (1 - lichen) + 46 * lichen);
+      dImg.data[o + 2] = Math.round(shade * 1.06 * (1 - lichen) + 32 * lichen);
+      dImg.data[o + 3] = 255;
+
+      rough[idx] = 0.86 + (1 - chip) * 0.11;
     }
   }
   dCtx.putImageData(dImg, 0, 0);
@@ -363,7 +441,7 @@ export function createBarkPbr(): PbrTextureSet {
   return {
     map,
     roughnessMap: arrayToHalfFloatRoughnessTexture(rough, size, 4),
-    normalMap: heightToHalfFloatNormalTexture(height, size, 5.2, 4),
+    normalMap: heightToHalfFloatNormalTexture(height, size, 3.8, 4),
   };
 }
 
@@ -436,16 +514,26 @@ export function createSpruceBoughTexture(): THREE.CanvasTexture {
         for (const ns of [-1, 1]) {
           const nAng = ang + ns * (0.46 + hash2(n, i, 256, 11) * 0.44);
           const nLen = 16 + (1 - f * 0.32) * 24;
-          const lit = 0.52 + f * 0.62 + t * 0.14;
-          const rr = Math.min(255, Math.round((18 + (n % 12)) * lit));
-          const gg = Math.min(255, Math.round((42 + (n % 22)) * lit));
-          const bb = Math.min(255, Math.round((27 + (n % 14)) * lit));
+          const lit = 0.44 + f * 0.72 + t * 0.18;
+          const varTone = hash2(n, i + 7, 128, 31) * 0.22;
+          const rr = Math.min(255, Math.round((15 + (n % 14)) * (lit + varTone * 0.5)));
+          const gg = Math.min(255, Math.round((44 + (n % 24)) * (lit + varTone)));
+          const bb = Math.min(255, Math.round((28 + (n % 16)) * (lit + varTone * 0.6)));
           ctx.strokeStyle = `rgb(${rr},${gg},${bb})`;
-          ctx.lineWidth = 3.6;
+          ctx.lineWidth = 3.2;
           ctx.beginPath();
           ctx.moveTo(bx, by);
           ctx.lineTo(bx + Math.sin(nAng) * nLen, by - Math.cos(nAng) * nLen);
           ctx.stroke();
+          // Tiny rain-dampened pale outer tip highlight on outer shoots
+          if (f > 0.68 && (n % 3 === 0)) {
+            ctx.strokeStyle = `rgba(${Math.min(255, rr + 24)},${Math.min(255, gg + 32)},${Math.min(255, bb + 26)},0.65)`;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.moveTo(bx + Math.sin(nAng) * nLen * 0.62, by - Math.cos(nAng) * nLen * 0.62);
+            ctx.lineTo(bx + Math.sin(nAng) * nLen, by - Math.cos(nAng) * nLen);
+            ctx.stroke();
+          }
         }
       }
     }
@@ -475,44 +563,58 @@ export function createLeafClusterTexture(): THREE.CanvasTexture {
   ctx.stroke();
 
   // Dense organic overlapping wet leaf blades radiating cleanly inside circular alpha cluster
-  const leafCount = 180;
+  const leafCount = 220;
   for (let i = 0; i < leafCount; i++) {
     const a = hash2(i, 1, 512, 601) * Math.PI * 2;
-    const rad = Math.pow(hash2(i, 2, 512, 613), 0.58) * 188;
+    const rad = Math.pow(hash2(i, 2, 512, 613), 0.58) * 194;
     const lx = size * 0.5 + Math.cos(a) * rad;
     const ly = size * 0.5 + Math.sin(a) * rad;
     const rot = a + (hash2(i, 3, 512, 619) - 0.5) * 1.1;
-    const lw = 14 + hash2(i, 4, 512, 631) * 14;
-    const ll = 26 + hash2(i, 5, 512, 641) * 20;
-    const depthShade = 0.45 + (rad / 188) * 0.55;
-    const r = Math.round((22 + (i % 18)) * depthShade);
-    const g = Math.round((44 + (i % 24)) * depthShade);
-    const b = Math.round((24 + (i % 12)) * depthShade);
+    const lw = 13 + hash2(i, 4, 512, 631) * 15;
+    const ll = 24 + hash2(i, 5, 512, 641) * 22;
+    const depthShade = 0.36 + (rad / 194) * 0.64;
+    const warmAut = (i % 9 === 0) ? 16 : 0;
+    const r = Math.round((20 + (i % 18) + warmAut) * depthShade);
+    const g = Math.round((46 + (i % 26) + Math.round(warmAut * 0.4)) * depthShade);
+    const b = Math.round((22 + (i % 13)) * depthShade);
 
     ctx.save();
     ctx.translate(lx, ly);
     ctx.rotate(rot);
-    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    const lg = ctx.createLinearGradient(0, -ll * 0.5, 0, ll * 0.5);
+    lg.addColorStop(0, `rgb(${Math.min(255, r + 10)},${Math.min(255, g + 14)},${Math.min(255, b + 8)})`);
+    lg.addColorStop(1, `rgb(${Math.max(4, r - 8)},${Math.max(6, g - 10)},${Math.max(4, b - 6)})`);
+    ctx.fillStyle = lg;
     ctx.beginPath();
     ctx.moveTo(0, -ll * 0.5);
-    ctx.quadraticCurveTo(lw, 0, 0, ll * 0.5);
-    ctx.quadraticCurveTo(-lw, 0, 0, -ll * 0.5);
+    ctx.quadraticCurveTo(lw, -ll * 0.08, 0, ll * 0.5);
+    ctx.quadraticCurveTo(-lw, -ll * 0.08, 0, -ll * 0.5);
     ctx.fill();
-    // Tiny dark central vein
-    ctx.strokeStyle = `rgba(12, 22, 12, 0.35)`;
-    ctx.lineWidth = 1.2;
+    // Crisp leaf midrib + faint lateral veins
+    ctx.strokeStyle = `rgba(10, 20, 10, 0.40)`;
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
     ctx.moveTo(0, -ll * 0.42);
     ctx.lineTo(0, ll * 0.42);
     ctx.stroke();
+    if (i % 2 === 0) {
+      ctx.strokeStyle = `rgba(92, 118, 92, 0.18)`;
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(-lw * 0.25, -ll * 0.25);
+      ctx.quadraticCurveTo(0, -ll * 0.42, lw * 0.28, -ll * 0.22);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
+  tex.anisotropy = 8;
   return tex;
 }
+
+
 
 /**
  * 256x256 wet dark-olive sedge/fern grass clump alpha card (dark base -> moody green tips, NO neon specks!).
@@ -549,6 +651,8 @@ export function createGrassClumpTexture(): THREE.CanvasTexture {
   tex.anisotropy = 4;
   return tex;
 }
+
+
 
 /**
  * 512x512 stitched matte automotive leather grain PBR (16-bit normal/roughness).
@@ -847,6 +951,76 @@ export function createCorvetteEmblemTexture(): THREE.CanvasTexture {
   ctx.lineTo(128, 76);
   ctx.stroke();
 
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/**
+ * 256x256 weathered galvanized steel PBR maps for highway W-beam guardrails & I-beam posts!
+ */
+export function createGalvanizedMetalPbr(): PbrTextureSet {
+  const size = 256;
+  const [dc, dCtx] = makeCanvas(size, size);
+  const dImg = dCtx.createImageData(size, size);
+  const dd = dImg.data;
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const idx = y * size + x;
+      const spangle = hash2(x >> 2, y >> 2, size >> 2, 41);
+      const streak = fbmTile(u, v * 0.25, 10, 3, 53);
+      const grime = Math.max(0, 0.35 - Math.abs(v - 0.5)) * fbmTile(u, v, 8, 3, 67);
+      height[idx] = spangle * 0.28 + streak * 0.44 + grime * 0.28;
+      rough[idx] = Math.max(0.28, Math.min(0.86, 0.42 + spangle * 0.16 + grime * 0.32 - streak * 0.08));
+      const base = 112 + spangle * 28 + streak * 22 - grime * 58;
+      const o = idx * 4;
+      dd[o] = Math.max(0, Math.min(255, Math.round(base * 0.96)));
+      dd[o + 1] = Math.max(0, Math.min(255, Math.round(base * 1.00)));
+      dd[o + 2] = Math.max(0, Math.min(255, Math.round(base * 1.05)));
+      dd[o + 3] = 255;
+    }
+  }
+  dCtx.putImageData(dImg, 0, 0);
+  const map = new THREE.CanvasTexture(dc);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 4;
+  return {
+    map,
+    roughnessMap: arrayToHalfFloatRoughnessTexture(rough, size, 4),
+    normalMap: heightToHalfFloatNormalTexture(height, size, 1.4, 4),
+  };
+}
+
+/**
+ * High-contrast retroreflective highway curve chevron signboard texture (subtle luminous amber glow at night!).
+ */
+export function createGlowingChevronTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#0d1015';
+  ctx.fillRect(0, 0, 256, 256);
+  // Crisp thin reflective safety border
+  ctx.strokeStyle = 'rgba(255, 190, 68, 0.9)';
+  ctx.lineWidth = 10;
+  ctx.strokeRect(10, 10, 236, 236);
+  // Bold luminous highway chevron arrow '>' pointing +X
+  ctx.strokeStyle = '#ffbc38';
+  ctx.lineWidth = 44;
+  ctx.lineCap = 'square';
+  ctx.lineJoin = 'miter';
+  ctx.beginPath();
+  ctx.moveTo(76, 40);
+  ctx.lineTo(186, 128);
+  ctx.lineTo(76, 216);
+  ctx.stroke();
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;

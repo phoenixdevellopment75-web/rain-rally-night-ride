@@ -103,7 +103,7 @@ export class HudOverlay {
         <button class="pill-btn hud-cam-pill" data-el="res-btn" title="Graphics Preset (1080p / 720p / Low)">720p</button>
         <button class="pill-btn hud-cam-pill" data-el="fx-btn" title="Toggle Post-Processing (B)">FX</button>
         <button class="pill-btn hud-cam-pill" data-el="drv-btn" title="Toggle Drivetrain (RWD / AWD)">RWD</button>
-        <button class="pill-btn hud-cam-pill" data-el="cam-btn" title="Switch Camera (C)">Cockpit</button>
+        <button class="pill-btn hud-cam-pill" data-el="cam-btn" title="Switch Camera (C: Chase / Hood / Road / Orbit)">Chase</button>
         <button class="icon-btn" data-el="rec-btn" title="Record Run (V)">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg>
         </button>
@@ -314,7 +314,8 @@ export class HudOverlay {
 
     // Camera, weather, graphics preset, FX, drivetrain pills & record indicator
     this.camBtn.textContent = t.cameraMode;
-    this.keybindEl.classList.toggle('in-cockpit', t.cameraMode.toUpperCase() === 'COCKPIT');
+    this.keybindEl.classList.toggle('in-cockpit', false);
+    this.rightEl.classList.toggle('in-cockpit', false);
     this.wxBtn.textContent = t.weather.toUpperCase();
     this.resBtn.textContent = t.resPreset;
     this.fpsPillEl.textContent = `${t.fps} FPS · ${t.frameMs.toFixed(0)}ms`;
