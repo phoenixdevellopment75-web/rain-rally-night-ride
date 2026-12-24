@@ -1,0 +1,76 @@
+{
+  "sourceFile": "/home/phoenix/Downloads/3d-red-sports-car.glb",
+  "origVerts": 451569,
+  "origTris": 499451,
+  "outVerts": 90445,
+  "outTris": 64641,
+  "removedWheelTris": 85193,
+  "outSizeBytes": 7654316,
+  "scaleFactor": 2.40558,
+  "rotateY": 3.141592653589793,
+  "groundOffsetY": 0.59215,
+  "rearFaceZ": 2.1786,
+  "rawBounds": {
+    "min": [
+      -0.4516252875328064,
+      -0.2461569607257843,
+      -0.9111258387565613
+    ],
+    "max": [
+      0.4522383213043213,
+      0.25494396686553955,
+      0.9096425771713257
+    ]
+  },
+  "dimensions": {
+    "width": 2.174,
+    "height": 1.205,
+    "length": 4.38
+  },
+  "wheels": [
+    {
+      "id": "fr",
+      "isFront": true,
+      "isLeft": false,
+      "x": 0.9045,
+      "y": 0.3684,
+      "z": -1.02,
+      "radius": 0.3681,
+      "rimRadius": 0.2502,
+      "width": 0.2839
+    },
+    {
+      "id": "fl",
+      "isFront": true,
+      "isLeft": true,
+      "x": -0.9045,
+      "y": 0.3684,
+      "z": -1.02,
+      "radius": 0.3681,
+      "rimRadius": 0.2502,
+      "width": 0.2839
+    },
+    {
+      "id": "rr",
+      "isFront": false,
+      "isLeft": false,
+      "x": 0.8901,
+      "y": 0.3732,
+      "z": 1.3904,
+      "radius": 0.3777,
+      "rimRadius": 0.2598,
+      "width": 0.3175
+    },
+    {
+      "id": "rl",
+      "isFront": false,
+      "isLeft": true,
+      "x": -0.8901,
+      "y": 0.3732,
+      "z": 1.3904,
+      "radius": 0.3777,
+      "rimRadius": 0.2598,
+      "width": 0.3175
+    }
+  ]
+}
