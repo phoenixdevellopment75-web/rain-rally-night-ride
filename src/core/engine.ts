@@ -1,4 +1,10 @@
-import { CameraController } from '../camera/cameraController';
+import { CameraController, type CinematicShotKind } from '../camera/cameraController';
+import {
+  exportReplayToMp4,
+  ReplayBuffer,
+  sampleReplayAt,
+  type ExportOptions,
+} from './replay';
 import {
   startGlobalRunSession,
   submitGlobalRun,
@@ -15,7 +21,7 @@ import {
 } from '../types';
 import { HudOverlay } from '../ui/hud';
 import { MenuSystem } from '../ui/menus';
-import { SportsCarModel } from '../vehicle/carModel';
+import { SportsCarModel, type WheelContactPatch } from '../vehicle/carModel';
 import { VehiclePhysics, type PhysicsState } from '../vehicle/physics';
 import { RainForestEnvironment } from '../world/environment';
 import { getTerrainHeightOffset, TrackGenerator } from '../world/track';
@@ -69,9 +75,25 @@ export class GameEngine {
   private recRevokeTimer: number | null = null;
   private recChunks: Blob[] = [];
   private isRecording = false;
+  private replay = new ReplayBuffer();
+  private exportBusy = false;
   private activeRunToken: RunSessionToken | null = null;
   private onUnlockAudio = (): void => this.audio.unlock();
+  private onQuickCamKey = (e: KeyboardEvent): void => {
+    if (this.phase === 'playing' && e.key === '1') {
+      this.cameraCtrl.setMode('chase');
+    }
+  };
   private startingMode = false;
+  private readonly wheelPatches: WheelContactPatch[] = [
+    { x: 0, y: 0, z: 0, side: -1, isFront: true, radius: 0.34, slipRatio: 0 },
+    { x: 0, y: 0, z: 0, side: 1, isFront: true, radius: 0.34, slipRatio: 0 },
+    { x: 0, y: 0, z: 0, side: -1, isFront: false, radius: 0.35, slipRatio: 0 },
+    { x: 0, y: 0, z: 0, side: 1, isFront: false, radius: 0.35, slipRatio: 0 },
+  ];
+  private perfEnabled = window.location.search.includes('perf=1');
+  private perfEl: HTMLDivElement | null = null;
+  private perfTick = 0;
 
   constructor(canvas: HTMLCanvasElement, uiRoot: HTMLElement) {
     this.canvas = canvas;
@@ -91,6 +113,9 @@ export class GameEngine {
       this.settings.graphics.showTouchControls = true;
     }
 
+    if (window.location.search.includes('showcase=1')) {
+      this.settings.graphics.renderScale = 1.0;
+    }
     this.gameRenderer = new GameRenderer(canvas, this.settings.graphics);
     const prof = this.gameRenderer.getProfile();
 
@@ -112,11 +137,8 @@ export class GameEngine {
     this.gameRenderer.scene.add(this.carModel.root);
     this.gameRenderer.scene.add(this.carModel.headlightRig);
 
-    this.cameraCtrl = new CameraController(
-      this.gameRenderer.camera,
-      this.settings.seatBase,
-      this.settings.seatAtSpeed
-    );
+    this.cameraCtrl = new CameraController(this.gameRenderer.camera);
+    this.cameraCtrl.setCarId(this.settings.selectedCar);
 
     this.physics = new VehiclePhysics((strength, label) => {
       this.audio.playImpact(strength);
@@ -193,7 +215,7 @@ export class GameEngine {
       },
       onStereoPrev: () => this.audio.prevTrack(),
       onStereoNext: () => this.audio.nextTrack(),
-      onToggleRecord: () => this.toggleRecording(),
+      onToggleRecord: () => this.menus.openExportModal(),
     });
 
     this.hud = new HudOverlay({
@@ -210,7 +232,7 @@ export class GameEngine {
         if (this.phase === 'playing') this.pause();
         else if (this.phase === 'paused') this.resume();
       },
-      onToggleRecord: () => this.toggleRecording(),
+      onToggleRecord: () => this.menus.openExportModal(),
       onToggleLights: () => this.cycleLights(),
       onToggleWipers: () => { this.wipersOn = !this.wipersOn; },
       onToggleLeftBlinker: () => this.toggleBlinker('left'),
@@ -230,12 +252,33 @@ export class GameEngine {
       onRestart: () => this.startMode(this.mode),
       onReturnToMenu: () => this.returnToMenu(),
       onSettingsChanged: (s) => this.applySettings(s),
-      onToggleRecord: () => this.toggleRecording(),
+      onToggleRecord: () => this.menus.openExportModal(),
       onToggleFullscreen: () => this.toggleFullscreen(),
+      getReplayStats: () => ({
+        recording: this.replay.isRecording(),
+        durationSec: this.replay.getDurationSec(),
+        samples: this.replay.getSampleCount(),
+      }),
+      onStartReplayCapture: () => {
+        this.replay.start();
+        this.isRecording = true;
+      },
+      onStopReplayCapture: () => {
+        this.replay.stop();
+        this.isRecording = false;
+      },
+      onExportReplayMp4: (opts) => this.handleExportReplayMp4(opts),
+      onFallbackLiveRecord: () => this.toggleRecording(),
     });
 
     this.uiRoot.appendChild(this.hud.el);
     this.uiRoot.appendChild(this.menus.el);
+    if (this.perfEnabled) {
+      const pEl = document.createElement('div');
+      pEl.className = 'perf-overlay';
+      this.uiRoot.appendChild(pEl);
+      this.perfEl = pEl;
+    }
     this.physics.drivetrain = this.settings.drivetrain;
     this.physics.setVehicleSpec(this.settings.selectedCar);
     this.input.setInputMode(this.settings.inputMode);
@@ -247,6 +290,7 @@ export class GameEngine {
     // Unlock Web Audio on first user interaction anywhere (named handler so dispose() cleans up cleanly)
     window.addEventListener('pointerdown', this.onUnlockAudio, { once: true });
     window.addEventListener('keydown', this.onUnlockAudio, { once: true });
+    window.addEventListener('keydown', this.onQuickCamKey);
   }
 
   private onResize = (): void => {
@@ -501,6 +545,7 @@ export class GameEngine {
     saveSettings(s);
     if (s.selectedCar !== this.carModel.getActiveCarId()) {
       this.physics.setVehicleSpec(s.selectedCar);
+      this.cameraCtrl.setCarId(s.selectedCar);
       void this.carModel.setCar(s.selectedCar);
     }
     if (s.tuning.rimStyle !== this.carModel.getActiveRimStyle()) {
@@ -528,7 +573,7 @@ export class GameEngine {
     this.audio.applySettings(s.audio);
     this.physics.drivetrain = s.drivetrain;
     this.input.setInputMode(s.inputMode);
-    this.cameraCtrl.setSeatConfig(s.seatBase, s.seatAtSpeed);
+    this.cameraCtrl.setCarId(s.selectedCar);
     this.hud.setMuted(s.audio.muted);
     this.hud.setShowTouch(s.graphics.showTouchControls);
     if (this.phase === 'playing') {
@@ -570,16 +615,16 @@ export class GameEngine {
     const next = order[(order.indexOf(g.resPreset) + 1) % order.length];
     g.resPreset = next;
     if (next === '1080p') {
-      g.preset = 'high'; g.renderScale = 1.0; g.renderDistance = 440; g.roadReflectionScale = 0.5;
-      g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.94; g.rainCount = 2800;
-      g.bloomEnabled = true; g.lensDistortionEnabled = true; g.aa = '4x';
+      g.preset = 'high'; g.renderScale = 1.0; g.renderDistance = 360; g.roadReflectionScale = 0.42;
+      g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.90; g.rainCount = 2200;
+      g.bloomEnabled = true; g.lensDistortionEnabled = true; g.aa = '2x';
     } else if (next === '720p') {
-      g.preset = 'medium'; g.renderScale = 0.85; g.renderDistance = 320; g.roadReflectionScale = 0.35;
-      g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.78; g.rainCount = 1900;
+      g.preset = 'medium'; g.renderScale = 0.85; g.renderDistance = 300; g.roadReflectionScale = 0.30;
+      g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.72; g.rainCount = 1500;
       g.bloomEnabled = true; g.lensDistortionEnabled = false; g.aa = '2x';
     } else {
       g.preset = 'low'; g.renderScale = 0.75; g.renderDistance = 200; g.roadReflectionScale = 0;
-      g.nightShadowMode = 'ao'; g.foliageDensity = 0.50; g.rainCount = 950;
+      g.nightShadowMode = 'ao'; g.foliageDensity = 0.48; g.rainCount = 800;
       g.bloomEnabled = false; g.lensDistortionEnabled = false; g.aa = 'off';
     }
     this.applySettings(this.settings);
@@ -593,30 +638,169 @@ export class GameEngine {
     }
   }
 
+  private async handleExportReplayMp4(opts: ExportOptions): Promise<void> {
+    const frames = this.replay.getFrames();
+    if (frames.length < 2) throw new Error('Drive a few seconds with Replay Capture enabled first.');
+    this.exportBusy = true;
+    const prevHudVis = this.settings.graphics.showHud;
+    const prevCamMode = this.cameraCtrl.mode;
+    const prevCar = this.carModel.getActiveCarId();
+    const prevWeather = this.settings.weather;
+    const prevModal = this.menus.getActiveModal();
+
+    try {
+      this.hud.setVisible(opts.includeHud);
+      this.cameraCtrl.setMode(opts.camera);
+      const result = await exportReplayToMp4(
+        this.canvas,
+        frames,
+        opts,
+        (simT, dt, st) => {
+          const rf = sampleReplayAt(frames, simT, st);
+          if (rf.weather !== this.settings.weather) this.applyWeather(rf.weather);
+          this.carModel.sync(st, rf.braking, rf.reverse, rf.lightsOn, rf.blinker, rf.blinkerOn, dt);
+          const pc = this.carModel.getWheelContactPatches(this.wheelPatches);
+          this.env.update(
+            dt, this.track, st.currentS, st.x, st.y, st.z, st.heading,
+            st.speedMs, st.inPuddle, st.isDrifting, st.surfaceTag, rf.braking ? 1 : 0,
+            pc >= 4 ? this.wheelPatches : undefined
+          );
+          const curv = this.track.sampleAtS(st.currentS).curvature;
+          this.cameraCtrl.update(
+            dt, simT, st,
+            { throttle: 0, brake: 0, steer: 0, handbrake: 0, lookDeltaX: 0, lookDeltaY: 0, wheelDelta: 0, zoomHeld: false, isDragging: false },
+            false,
+            (cx, cz) => {
+              const p = this.track.project(cx, cz, st.currentS);
+              const absL = Math.abs(p.lateral);
+              if (absL <= 4.35) return p.sample.y;
+              return p.sample.y + getTerrainHeightOffset(p.sample.s, absL, p.lateral >= 0 ? 1 : -1);
+            },
+            curv
+          );
+          this.env.setChunksVisibleNear(st.x, st.z, 120);
+          this.gameRenderer.updateEnvironmentProbe(st.x, st.y, st.z, this.carModel.root);
+          this.env.renderRoadReflection(this.gameRenderer.renderer, this.gameRenderer.camera, st.y, this.carModel.root);
+          this.env.cullChunksForCamera(this.gameRenderer.camera);
+          this.gameRenderer.render(st.speedKmh, st.steerAngle, dt, opts.camera === 'chase' ? 5.4 : 0);
+        },
+        this.renderPhysState
+      );
+
+      const url = URL.createObjectURL(result.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = result.filename;
+      a.click();
+      if (this.recRevokeTimer !== null) window.clearTimeout(this.recRevokeTimer);
+      this.recRevokeTimer = window.setTimeout(() => {
+        URL.revokeObjectURL(url);
+        this.recRevokeTimer = null;
+      }, 6000);
+      console.info('[+4°] Exported MP4 replay:', {
+        filename: result.filename,
+        bytes: result.blob.size,
+        width: result.width,
+        height: result.height,
+        fps: result.fps,
+        frames: result.frameCount,
+        codec: result.codec,
+      });
+    } finally {
+      this.exportBusy = false;
+      this.cameraCtrl.setMode(prevCamMode);
+      if (prevCar !== this.carModel.getActiveCarId()) await this.carModel.setCar(prevCar);
+      this.applyWeather(prevWeather);
+      this.hud.setVisible(this.phase === 'playing' && prevHudVis);
+      if (prevModal === 'export') this.menus.openModal('export');
+    }
+  }
+
+  public async showcaseSet(
+    carId: typeof this.settings.selectedCar,
+    weather: WeatherMode,
+    shot: CinematicShotKind,
+    progress01: number,
+    speedMs = 18,
+    shake?: { x?: number; y?: number; roll?: number },
+    brakingOverride?: boolean,
+    sStart = 42,
+    sSpan = 55
+  ): Promise<void> {
+    if (this.carModel.getActiveCarId() !== carId) {
+      this.settings.selectedCar = carId;
+      this.physics.setVehicleSpec(carId);
+      this.cameraCtrl.setCarId(carId);
+      await this.carModel.setCar(carId);
+    }
+    this.applyWeather(weather);
+    const sp = this.track.sampleAtS(sStart + progress01 * sSpan);
+    const st = this.renderPhysState;
+    const isBraking = brakingOverride ?? shot === 'long-lens-brake';
+    st.x = sp.x; st.y = sp.y; st.z = sp.z; st.heading = sp.heading;
+    st.currentS = sp.s; st.roadHeading = sp.heading;
+    st.speedMs = speedMs; st.speedKmh = speedMs * 3.6;
+    st.pitch = isBraking ? -0.024 : 0.011;
+    st.roll = sp.curvature * speedMs * 0.04;
+    st.longG = isBraking ? -0.84 : 0.36;
+    st.latG = sp.curvature * speedMs * 0.14;
+    st.inPuddle = weather === 'rain';
+    st.surfaceWetness = weather === 'clear' ? 0.08 : weather === 'foggy' ? 0.46 : weather === 'snow' ? 0.62 : 0.90;
+    for (let i = 0; i < 4; i++) {
+      st.wheels[i].spinAngle = -(progress01 * 38);
+      st.wheels[i].steerAngle = sp.curvature * 14;
+      st.wheels[i].compression = isBraking && i < 2 ? 0.036 : 0.01;
+    }
+    this.carModel.sync(st, isBraking, false, true, 'off', false, 0.0417);
+    const pc = this.carModel.getWheelContactPatches(this.wheelPatches);
+    this.env.update(0.0417, this.track, st.currentS, st.x, st.y, st.z, st.heading, speedMs, st.inPuddle, false, 'road', isBraking ? 1 : 0, pc >= 4 ? this.wheelPatches : undefined);
+    this.cameraCtrl.updateCinematicShot(0.0417, st, sp.curvature, shot, progress01, (cx, cz) => {
+      const p = this.track.project(cx, cz, st.currentS);
+      return Math.abs(p.lateral) <= 4.35 ? p.sample.y : p.sample.y + getTerrainHeightOffset(p.sample.s, Math.abs(p.lateral), p.lateral >= 0 ? 1 : -1);
+    });
+    // Motivated, showcase-only low-frequency camera shake (never affects normal gameplay cameras!)
+    if (shake && ((shake.x ?? 0) !== 0 || (shake.y ?? 0) !== 0 || (shake.roll ?? 0) !== 0)) {
+      this.gameRenderer.camera.position.x += shake.x ?? 0;
+      this.gameRenderer.camera.position.y += shake.y ?? 0;
+      if (shake.roll) this.gameRenderer.camera.rotateZ(shake.roll);
+    }
+    this.env.setChunksVisibleNear(st.x, st.z, 132);
+    this.gameRenderer.updateEnvironmentProbe(st.x, st.y, st.z, this.carModel.root);
+    this.env.renderRoadReflection(this.gameRenderer.renderer, this.gameRenderer.camera, st.y, this.carModel.root);
+    this.env.cullChunksForCamera(this.gameRenderer.camera);
+    this.gameRenderer.render(st.speedKmh, st.steerAngle, 0.0417, 0);
+  }
+
   private toggleRecording(): void {
-    if (this.isRecording) {
+    if (this.isRecording && !this.replay.isRecording()) {
       this.mediaRecorder?.stop();
       this.isRecording = false;
       return;
     }
     if (typeof MediaRecorder === 'undefined' || !this.canvas.captureStream) return;
     try {
+      // Detect genuine MP4 container support first; NEVER mislabel WebM as .mp4!
+      const mp4Mime = ['video/mp4;codecs=avc1.42E01E', 'video/mp4'].find((m) => MediaRecorder.isTypeSupported(m));
+      const webmMime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8'].find((m) => MediaRecorder.isTypeSupported(m));
+      const chosenMime = mp4Mime ?? webmMime;
+      if (!chosenMime) return;
+      const ext = mp4Mime ? 'mp4' : 'webm';
       const stream = this.canvas.captureStream(30);
       this.recStream = stream;
-      const mr = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
+      const mr = new MediaRecorder(stream, { mimeType: chosenMime, videoBitsPerSecond: 4_000_000 });
       this.recChunks = [];
       mr.ondataavailable = (e) => {
         if (e.data.size > 0) this.recChunks.push(e.data);
       };
       mr.onstop = () => {
-        const blob = new Blob(this.recChunks, { type: 'video/webm' });
+        const blob = new Blob(this.recChunks, { type: chosenMime });
         this.recChunks = [];
         stream.getTracks().forEach((t) => t.stop());
         if (this.recStream === stream) this.recStream = null;
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `plus4-${this.mode}-${Date.now()}.webm`;
+        a.download = `plus4-${this.mode}-${Date.now()}.${ext}`;
         a.click();
         if (this.recRevokeTimer !== null) window.clearTimeout(this.recRevokeTimer);
         this.recRevokeTimer = window.setTimeout(() => {
@@ -655,13 +839,16 @@ export class GameEngine {
 
     const inputState = this.input.sample();
 
+    const tFrameStart = performance.now();
+    let physMs = 0;
     const fixedDt = 1 / 60;
     if (this.phase === 'playing') {
       this.elapsedRunMs += rawDt * 1000;
 
-      // Fixed 60Hz sub-step physics + smooth alpha interpolation for zero-glitch orbit/chase animations!
+      // Fixed 60Hz sub-step physics + smooth alpha interpolation; clamp excess catch-up after tab pauses!
       this.accumulator += rawDt;
       let steps = 0;
+      const tPhysStart = performance.now();
       while (this.accumulator >= fixedDt && steps < 4) {
         this.copyPhysState(this.lastPhysState, this.prevPhysState);
         const stepOut = this.physics.step(fixedDt, inputState, this.track);
@@ -669,6 +856,8 @@ export class GameEngine {
         this.accumulator -= fixedDt;
         steps++;
       }
+      if (this.accumulator > fixedDt * 2) this.accumulator = fixedDt;
+      physMs = performance.now() - tPhysStart;
 
       if (this.lastPhysState.speedKmh > this.peakSpeedKmh) this.peakSpeedKmh = this.lastPhysState.speedKmh;
       if (this.mode === 'rally' && this.lastPhysState.distanceM > this.settings.bestRallyMeters) {
@@ -734,16 +923,38 @@ export class GameEngine {
       this.blinkerOn = false;
     }
 
-    // On main menu (without Tune modal open), play the prerecorded cinematic showcase video
-    // and SKIP heavy live 3D rendering, mirrors, and planar reflections (near-0% GPU load!)
+    if (this.exportBusy) return;
     const isShowcaseCapture = window.location.search.includes('showcase=1');
-    const menuVideoMode = !isShowcaseCapture && this.phase === 'menu' && this.menus.getActiveModal() !== 'settings';
+    if (isShowcaseCapture && this.phase === 'menu') {
+      return;
+    }
+    const activeModal = this.menus.getActiveModal();
+    const menuVideoMode = !isShowcaseCapture && this.phase === 'menu' && activeModal !== 'settings' && activeModal !== 'leaderboard' && activeModal !== 'export';
     this.menus.setMenuVideoVisible(menuVideoMode);
     if (menuVideoMode) {
       return;
     }
 
-    // Update road chunks FIRST using REAL track arc-length `st.currentS` (never drifts behind!)
+    if (this.phase === 'playing' && this.replay.isRecording()) {
+      this.replay.push(
+        this.totalTimeSec,
+        this.lastPhysState,
+        inputState.brake > 0.1 || inputState.handbrake > 0.1,
+        this.lastPhysState.gear === -1,
+        this.lightsOn,
+        this.highBeams,
+        this.blinker,
+        this.blinkerOn,
+        this.carModel.getActiveCarId(),
+        this.settings.weather
+      );
+    }
+
+    // Update vehicle rig first so wheel contact patches reflect the EXACT active car + suspension state!
+    this.carModel.sync(st, inputState.brake > 0.1 || inputState.handbrake > 0.1, st.gear === -1, this.lightsOn, this.blinker, this.blinkerOn, rawDt);
+    const patchCount = this.carModel.getWheelContactPatches(this.wheelPatches);
+
+    // Update road chunks using REAL track arc-length `st.currentS` + per-wheel spray origins
     this.env.update(
       rawDt,
       this.track,
@@ -756,19 +967,18 @@ export class GameEngine {
       st.inPuddle,
       st.isDrifting,
       st.surfaceTag,
-      this.phase === 'playing' ? inputState.brake : 0
+      this.phase === 'playing' ? inputState.brake : 0,
+      patchCount >= 4 ? this.wheelPatches : undefined
     );
 
-    // Update vehicle visual rig using smoothly interpolated state!
-    this.carModel.sync(st, inputState.brake > 0.1 || inputState.handbrake > 0.1, st.gear === -1, this.lightsOn, this.blinker, this.blinkerOn, rawDt);
-
-    // Camera update
+    // Camera update (pass live track curvature for motivated Cinematic director shots!)
+    const activeCurv = this.track.sampleAtS(st.currentS).curvature;
     this.cameraCtrl.update(rawDt, this.totalTimeSec, st, inputState, this.phase === 'menu', (cx, cz) => {
       const p = this.track.project(cx, cz, st.currentS);
       const absL = Math.abs(p.lateral);
       if (absL <= 4.35) return p.sample.y;
       return p.sample.y + getTerrainHeightOffset(p.sample.s, absL, p.lateral >= 0 ? 1 : -1);
-    });
+    }, activeCurv);
 
     // Audio update
     this.audio.update({
@@ -787,22 +997,58 @@ export class GameEngine {
       paused: this.phase !== 'playing',
     });
 
-    // Keep ALL surrounding 360° chunks visible for the CubeCamera probe & planar puddle reflection passes
-    // so both car paint and wet puddles reflect real nearby trees, canopy, sky, edges, and lamps!
-    this.env.setChunksVisibleNear(st.x, st.z, 165);
-    this.gameRenderer.updateEnvironmentProbe(st.x, st.y, st.z, this.carModel.root);
-    this.env.renderRoadReflection(this.gameRenderer.renderer, this.gameRenderer.camera, st.y, this.carModel.root);
+    const tRenderStart = performance.now();
+    // Only un-cull surrounding chunks on frames where the reflection probe or planar mirror actually executes!
+    const needProbe = this.gameRenderer.shouldUpdateProbe();
+    const needRefl = this.env.shouldRenderReflection();
+    let probeRan = false;
+    let reflRan = false;
+    if (needProbe || needRefl) {
+      this.env.setChunksVisibleNear(st.x, st.z, needRefl ? 132 : 96);
+      if (needProbe) probeRan = this.gameRenderer.updateEnvironmentProbe(st.x, st.y, st.z, this.carModel.root);
+      if (needRefl) reflRan = this.env.renderRoadReflection(this.gameRenderer.renderer, this.gameRenderer.camera, st.y, this.carModel.root);
+    }
 
-    // Restore strict forward-only chunk culling for the main camera pass
+    // Strict forward-only chunk culling for the main camera pass
     this.env.cullChunksForCamera(this.gameRenderer.camera);
 
-    // Main render pass with contact AO+bounce, Bloom, Motion Blur, Chromatic Aberration & Film Grain
+    // Main render pass (updates shadow maps strictly once per frame!)
     this.gameRenderer.render(
       st.speedKmh,
       st.steerAngle,
       rawDt,
       this.phase === 'playing' ? (this.cameraCtrl.mode === 'road' ? 6.8 : 5.4) : 0
     );
+    const renderMs = performance.now() - tRenderStart;
+    const cpuUpdateMs = tRenderStart - tFrameStart;
+    const stats = this.gameRenderer.getPerfStats();
+    (window as unknown as { __plus4Perf?: Record<string, unknown> }).__plus4Perf = {
+      fps: Math.round(this.fpsSmooth),
+      frameMs: +(1000 / Math.max(1, this.fpsSmooth)).toFixed(1),
+      cpuUpdateMs: +cpuUpdateMs.toFixed(2),
+      physicsMs: +physMs.toFixed(2),
+      renderMs: +renderMs.toFixed(2),
+      drawCalls: stats.drawCalls,
+      triangles: stats.triangles,
+      geometries: stats.geometries,
+      textures: stats.textures,
+      res: `${stats.width}x${stats.height}`,
+      preset: this.settings.graphics.preset,
+      scale: this.settings.graphics.renderScale,
+      shadows: stats.shadows,
+      probeRan,
+      reflRan,
+      car: this.settings.selectedCar,
+      weather: this.settings.weather,
+    };
+    if (this.perfEl && (++this.perfTick % 8 === 0)) {
+      this.perfEl.style.display = 'block';
+      this.perfEl.textContent =
+        `${Math.round(this.fpsSmooth)} FPS (${(1000 / Math.max(1, this.fpsSmooth)).toFixed(1)} ms)\n` +
+        `cpu ${cpuUpdateMs.toFixed(1)} | phys ${physMs.toFixed(1)} | rnd ${renderMs.toFixed(1)} ms\n` +
+        `dc ${stats.drawCalls} | tri ${(stats.triangles / 1000).toFixed(0)}k | geo ${stats.geometries} | tex ${stats.textures}\n` +
+        `${stats.width}x${stats.height} (${this.settings.graphics.preset}) sh:${stats.shadows ? 'on' : 'off'}`;
+    }
 
     // Update live FPS readout inside settings modal if open
     this.menus.updatePerfStat(Math.round(this.fpsSmooth), 1000 / Math.max(1, this.fpsSmooth));
@@ -867,6 +1113,7 @@ export class GameEngine {
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('pointerdown', this.onUnlockAudio);
     window.removeEventListener('keydown', this.onUnlockAudio);
+    window.removeEventListener('keydown', this.onQuickCamKey);
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       try { this.mediaRecorder.stop(); } catch { /* ignore */ }
     }
@@ -876,6 +1123,8 @@ export class GameEngine {
       window.clearTimeout(this.recRevokeTimer);
       this.recRevokeTimer = null;
     }
+    this.perfEl?.remove();
+    this.perfEl = null;
     this.menus.dispose();
     this.carModel.dispose();
     this.input.dispose();

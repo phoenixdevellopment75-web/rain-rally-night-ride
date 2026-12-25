@@ -1,6 +1,4 @@
 import {
-  DEFAULT_SEAT_BASE,
-  DEFAULT_SEAT_SPEED,
   DEFAULT_SETTINGS,
   DEFAULT_TUNING,
   type GameMode,
@@ -62,8 +60,6 @@ export function loadSettings(): StoredSettings {
       tuning: { ...DEFAULT_TUNING, ...(parsed.tuning ?? {}) },
       graphics: { ...DEFAULT_SETTINGS.graphics, ...(parsed.graphics ?? {}) },
       audio: { ...DEFAULT_SETTINGS.audio, ...(parsed.audio ?? {}) },
-      seatBase: { ...DEFAULT_SEAT_BASE, ...(parsed.seatBase ?? {}) },
-      seatAtSpeed: { ...DEFAULT_SEAT_SPEED, ...(parsed.seatAtSpeed ?? {}) },
       bestRallyMeters: typeof parsed.bestRallyMeters === 'number' ? parsed.bestRallyMeters : 0,
       bestSprintMs: typeof parsed.bestSprintMs === 'number' ? parsed.bestSprintMs : null,
     };

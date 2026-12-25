@@ -1026,3 +1026,48 @@ export function createGlowingChevronTexture(): THREE.CanvasTexture {
   tex.anisotropy = 4;
   return tex;
 }
+
+/**
+ * Seamless 256x256 motorsport radial tire rubber micro-grain PBR set.
+ * Tread grooves, directional sipes & moulded sidewall ribs are rendered analytically in
+ * wheel-local cylindrical coordinates in carModel.ts so there are zero UV seams at ±π.
+ */
+export function createTirePbr(): PbrTextureSet {
+  const size = 256;
+  const [c, ctx] = makeCanvas(size, size);
+  const img = ctx.createImageData(size, size);
+  const rough = new Float32Array(size * size);
+  const height = new Float32Array(size * size);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const g1 = fbmTile(u, v, 12, 3, 411);
+      const g2 = fbmTile(u, v, 36, 2, 727);
+      const h = g1 * 0.6 + g2 * 0.4;
+      height[y * size + x] = h;
+      // Rich matte vulcanized charcoal rubber (#24282e..#343942) — never featureless pure black!
+      const tone = 36 + Math.round(h * 18);
+      const o = (y * size + x) * 4;
+      img.data[o] = tone;
+      img.data[o + 1] = tone + 2;
+      img.data[o + 2] = tone + 6;
+      img.data[o + 3] = 255;
+      rough[y * size + x] = 0.78 + h * 0.14;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const map = new THREE.CanvasTexture(c);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(6, 6);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 4;
+
+  const roughnessMap = arrayToHalfFloatRoughnessTexture(rough, size, 4);
+  roughnessMap.repeat.set(6, 6);
+  const normalMap = heightToHalfFloatNormalTexture(height, size, 0.85, 4);
+  normalMap.repeat.set(6, 6);
+
+  return { map, roughnessMap, normalMap };
+}

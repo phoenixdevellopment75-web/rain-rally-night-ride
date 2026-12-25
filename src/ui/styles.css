@@ -200,7 +200,7 @@ button, input, select {
   justify-content: center;
 }
 
-/* ===== Prerecorded Cinematic Menu Video ===== */
+/* ===== Prerecorded Motorsport-Graded Menu Video ===== */
 .menu-bg-video {
   position: fixed;
   inset: 0;
@@ -210,7 +210,7 @@ button, input, select {
   z-index: 18;
   pointer-events: none;
   background: #05070a;
-  filter: brightness(0.94) contrast(1.04);
+  opacity: 1;
 }
 
 /* ===== Main Menu (Deliberate Motorsport Editorial Art Direction) ===== */
@@ -725,12 +725,6 @@ button, input, select {
   text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
 }
 
-/* Keep puddle/drift readouts cleanly above the retro cassette player in cockpit view */
-.hud-bottom-right.in-cockpit {
-  bottom: 168px;
-  right: 20px;
-}
-
 .hud-spawn-pill {
   position: fixed;
   left: 50%;
@@ -779,8 +773,7 @@ button, input, select {
   white-space: nowrap;
 }
 
-.hud-keybinds.kb-hidden,
-.hud-keybinds.in-cockpit {
+.hud-keybinds.kb-hidden {
   display: none;
 }
 
@@ -833,10 +826,64 @@ button, input, select {
 }
 
 .modal-header {
+  position: sticky;
+  top: -22px;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 16px;
+  margin: -22px -24px 16px;
+  padding: 18px 24px 12px;
+  background: #13161b;
+  border-bottom: 1px solid var(--border);
+}
+
+.adv-details {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.adv-details > summary {
+  cursor: pointer;
+  list-style: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 4px 0 8px;
+}
+
+.adv-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.adv-details > summary::before {
+  content: '▸ ';
+  color: var(--accent);
+}
+
+.adv-details[open] > summary::before {
+  content: '▾ ';
+}
+
+.perf-overlay {
+  display: none;
+  position: fixed;
+  top: 56px;
+  left: 16px;
+  z-index: 40;
+  padding: 6px 10px;
+  background: rgba(8, 10, 14, 0.86);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.45;
+  color: #dce4ee;
+  pointer-events: none;
+  white-space: pre;
 }
 
 .modal-title {
@@ -847,6 +894,7 @@ button, input, select {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin-bottom: 16px;
   border-bottom: 1px solid var(--border);

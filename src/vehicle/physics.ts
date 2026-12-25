@@ -446,10 +446,10 @@ export class VehiclePhysics {
       const torque = this.rpm >= MAX_RPM ? 0 : engineTorqueNm(this.rpm);
       wheelDriveForce = (input.throttle * torque * ratio * FINAL_DRIVE * 0.90) / avgWRad;
 
-      const maxTrac = mu * (this.drivetrain === 'awd' ? (fzFront + fzRear) * 0.94 : fzRear * 1.16);
-      if (wheelDriveForce > maxTrac && this.inPuddle && speedKmh > 28) {
+      const maxTrac = mu * (this.drivetrain === 'awd' ? (fzFront + fzRear) * 0.94 : fzRear * 1.14);
+      if (wheelDriveForce > maxTrac && speedKmh > 10 && mu < 1.18) {
         this.tcsActive = true;
-        wheelDriveForce = maxTrac * 0.97;
+        wheelDriveForce = maxTrac * 0.96;
       } else {
         this.tcsActive = false;
       }
@@ -498,17 +498,16 @@ export class VehiclePhysics {
       fBrakeFront += input.handbrake * 9200 * straightStop;
     }
 
-    // Smooth road slope tracking + zero-chatter tanh friction forces
+    // Smooth grade pitch estimate from road ahead/behind (final smoothedRoadPitch updated ONCE from 4-corner plane below!)
     const gAhead = this.sampleGroundHeight(track, this.pos.x + fwdX * (WHEELBASE * 0.5), this.pos.z + fwdZ * (WHEELBASE * 0.5));
     const gBehind = this.sampleGroundHeight(track, this.pos.x - fwdX * (WHEELBASE * 0.5), this.pos.z - fwdZ * (WHEELBASE * 0.5));
-    const roadPitchTarget = Math.atan2(gAhead.y - gBehind.y, WHEELBASE);
-    this.smoothedRoadPitch += (roadPitchTarget - this.smoothedRoadPitch) * (1 - Math.exp(-12 * dt));
+    const gradePitch = Math.atan2(gAhead.y - gBehind.y, WHEELBASE);
 
     const vSignSmooth = Math.tanh(vFwd * 2.5);
     const aeroDrag = 0.34 * vFwd * Math.abs(vFwd);
     const engineBrake = input.throttle < 0.05 && Math.abs(vFwd) > 0.15 ? 880 + this.rpm * 0.14 : 0;
     const rollDrag = MASS * GRAVITY * rollingCrr * vSignSmooth;
-    const gradeForce = -MASS * GRAVITY * Math.sin(this.smoothedRoadPitch);
+    const gradeForce = -MASS * GRAVITY * Math.sin(gradePitch);
 
     // Per-axle torque distribution (RWD vs 35/65 performance AWD)
     const frontDriveShare = this.drivetrain === 'awd' ? wheelDriveForce * 0.35 : 0;
@@ -738,7 +737,14 @@ export class VehiclePhysics {
       let targetOmega = baseOmega;
       if (hbLock && !w.isFront) targetOmega = 0;
       else if (this.absActive && input.brake > 0.45) targetOmega = baseOmega * 0.68;
-      else if (input.throttle > 0.65 && !w.isFront && speedKmh < 40 && this.drivetrain === 'rwd') targetOmega = baseOmega * 1.28;
+      else {
+        const axleForce = w.isFront ? frontDriveShare : rearDriveShare;
+        const axleCap = Math.max(1, muBrake * (w.isFront ? fzFront : fzRear));
+        const excessRatio = Math.max(0, (Math.abs(axleForce) / axleCap) - 0.68);
+        if (input.throttle > 0.25 && excessRatio > 0 && fVFwd >= 0) {
+          targetOmega = baseOmega * (1.0 + Math.min(0.45, excessRatio * 0.85));
+        }
+      }
       this.wheelSpinRates[i] += (targetOmega - this.wheelSpinRates[i]) * (1 - Math.exp(-18 * dt));
       w.spinAngle += this.wheelSpinRates[i] * dt;
       w.steerAngle = w.isFront ? this.steerAngle : 0;

@@ -1,6 +1,6 @@
 export type GameMode = 'rally' | 'sprint';
 export type GamePhase = 'loading' | 'menu' | 'playing' | 'paused' | 'finished';
-export type CameraMode = 'chase' | 'hood' | 'road' | 'orbit';
+export type CameraMode = 'chase' | 'hood' | 'road' | 'orbit' | 'cinematic';
 export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 export type NightShadowMode = 'ao' | 'dynamic';
 export type FpsLimit = 30 | 60 | 0; // 0 = unlimited
@@ -139,14 +139,6 @@ export interface TuningConfig {
   caliperColor: string;
 }
 
-export interface SeatConfig {
-  focalLengthMm: number; // 14 - 45 mm
-  offsetX: number; // meters (-0.25 .. 0.25)
-  offsetY: number; // meters (-0.18 .. 0.18)
-  offsetZ: number; // meters (-0.25 .. 0.25)
-  tiltDeg: number; // degrees (-12 .. 12)
-}
-
 export interface GraphicsSettings {
   preset: QualityPreset;
   renderScale: number; // 0.5 .. 1.0
@@ -185,8 +177,6 @@ export interface StoredSettings {
   tuning: TuningConfig;
   graphics: GraphicsSettings;
   audio: AudioSettings;
-  seatBase: SeatConfig;
-  seatAtSpeed: SeatConfig;
   bestRallyMeters: number;
   bestSprintMs: number | null;
 }
@@ -284,22 +274,6 @@ export interface CarDiagnostics {
   wheelPositions: Array<{ name: string; x: number; y: number; z: number; radius: number }>;
 }
 
-export const DEFAULT_SEAT_BASE: SeatConfig = {
-  focalLengthMm: 18,
-  offsetX: 0,
-  offsetY: 0,
-  offsetZ: 0,
-  tiltDeg: 3.5,
-};
-
-export const DEFAULT_SEAT_SPEED: SeatConfig = {
-  focalLengthMm: 16.5,
-  offsetX: 0,
-  offsetY: -0.015,
-  offsetZ: 0.05,
-  tiltDeg: 1.5,
-};
-
 export const DEFAULT_TUNING: TuningConfig = {
   carColor: '#8d1014',
   carFinish: 'metallic',
@@ -343,8 +317,6 @@ export const DEFAULT_SETTINGS: StoredSettings = {
     stereoVolume: 0.45,
     muted: false,
   },
-  seatBase: { ...DEFAULT_SEAT_BASE },
-  seatAtSpeed: { ...DEFAULT_SEAT_SPEED },
   bestRallyMeters: 0,
   bestSprintMs: null,
 };

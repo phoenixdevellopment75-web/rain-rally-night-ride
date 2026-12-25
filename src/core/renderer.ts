@@ -260,9 +260,9 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     aoEnabled: false,
     smaaEnabled: false,
     motionBlurEnabled: false,
-    maxLights: 3,
-    rainCount: 950,
-    treeDensity: 0.50,
+    maxLights: 1,
+    rainCount: 800,
+    treeDensity: 0.48,
     mirrorSize: 128,
     roadReflectionScale: 0.0,
     maxDpr: 1.0,
@@ -271,42 +271,42 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     shadowMapSize: 1024,
     shadowsEnabled: true,
     bloomEnabled: true,
+    bloomStrength: 0.08,
+    aoEnabled: true,
+    smaaEnabled: true,
+    motionBlurEnabled: true,
+    maxLights: 2,
+    rainCount: 1500,
+    treeDensity: 0.72,
+    mirrorSize: 160,
+    roadReflectionScale: 0.30,
+    maxDpr: 1.25,
+  },
+  high: {
+    shadowMapSize: 1024,
+    shadowsEnabled: true,
+    bloomEnabled: true,
     bloomStrength: 0.10,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
-    maxLights: 6,
-    rainCount: 1900,
-    treeDensity: 0.78,
-    mirrorSize: 160,
-    roadReflectionScale: 0.35,
-    maxDpr: 1.25,
-  },
-  high: {
-    shadowMapSize: 2048,
-    shadowsEnabled: true,
-    bloomEnabled: true,
-    bloomStrength: 0.12,
-    aoEnabled: true,
-    smaaEnabled: true,
-    motionBlurEnabled: true,
-    maxLights: 6,
-    rainCount: 2800,
-    treeDensity: 0.94,
+    maxLights: 3,
+    rainCount: 2200,
+    treeDensity: 0.90,
     mirrorSize: 224,
-    roadReflectionScale: 0.50,
+    roadReflectionScale: 0.42,
     maxDpr: 1.5,
   },
   ultra: {
     shadowMapSize: 2048,
     shadowsEnabled: true,
     bloomEnabled: true,
-    bloomStrength: 0.12,
+    bloomStrength: 0.11,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
-    maxLights: 6,
-    rainCount: 3600,
+    maxLights: 4,
+    rainCount: 2800,
     treeDensity: 1.0,
     mirrorSize: 256,
     roadReflectionScale: 0.50,
@@ -335,6 +335,7 @@ export class GameRenderer {
   private probeFace = 0;
   private probeTick = 0;
   private probeSeeded = false;
+  public lastProbeRan = false;
   private pmremRT: THREE.WebGLRenderTarget | null = null;
   private readonly prevViewProj = new THREE.Matrix4();
   private readonly currViewProj = new THREE.Matrix4();
@@ -356,6 +357,7 @@ export class GameRenderer {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
     this.renderer.shadowMap.enabled = settings.nightShadowMode === 'dynamic' && this.profile.shadowsEnabled;
+    this.renderer.shadowMap.autoUpdate = false; // Update shadow maps strictly once per main camera frame (never inside reflections!)
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.scene = new THREE.Scene();
@@ -368,14 +370,14 @@ export class GameRenderer {
     this.depthTex.type = THREE.UnsignedIntType;
 
     this.buildProceduralNightPMREM();
-    // Lightweight real-time environment reflection probe (128x128 HalfFloat CubeCamera, updates 1 face round-robin!)
-    this.probeRT = new THREE.WebGLCubeRenderTarget(128, {
+    // Lightweight real-time environment reflection probe (64x64 HalfFloat CubeCamera, updates 1 face round-robin without re-rendering shadows!)
+    this.probeRT = new THREE.WebGLCubeRenderTarget(64, {
       type: THREE.HalfFloatType,
       generateMipmaps: true,
       minFilter: THREE.LinearMipmapLinearFilter,
       magFilter: THREE.LinearFilter,
     });
-    this.probeCam = new THREE.CubeCamera(0.35, 220, this.probeRT);
+    this.probeCam = new THREE.CubeCamera(0.4, 150, this.probeRT);
     this.setupComposer();
     this.resize(window.innerWidth, window.innerHeight);
 
@@ -493,18 +495,30 @@ export class GameRenderer {
     return this.probeRT.texture;
   }
 
+  public shouldUpdateProbe(): boolean {
+    if (this.profile.roadReflectionScale <= 0 || this.settings.roadReflectionScale <= 0) return false;
+    if (!this.probeSeeded) return true;
+    const stride = this.settings.preset === 'medium' ? 10 : this.settings.preset === 'high' ? 6 : 4;
+    return (this.probeTick + 1) % stride === 0;
+  }
+
   /**
    * Lightweight real-time reflection probe update:
-   * - Seeds ALL 6 cube faces on the very first call so car paint never reflects black unrendered faces
-   * - Afterwards renders 1 face round-robin (every 6th frame on 720p, every 3rd frame on 1080p/Ultra)
+   * - Seeds ALL 6 cube faces once on init so car paint never reflects black faces
+   * - Afterwards renders 1 face round-robin (every 10th frame on Balanced, 6th on Quality, 4th on Ultra)
+   * - Never triggers shadow-map re-renders!
    */
-  public updateEnvironmentProbe(x: number, y: number, z: number, hideA?: THREE.Object3D, hideB?: THREE.Object3D): void {
-    if (this.profile.roadReflectionScale <= 0 || this.settings.roadReflectionScale <= 0) return;
+  public updateEnvironmentProbe(x: number, y: number, z: number, hideA?: THREE.Object3D, hideB?: THREE.Object3D): boolean {
+    this.lastProbeRan = false;
+    if (this.profile.roadReflectionScale <= 0 || this.settings.roadReflectionScale <= 0) return false;
     if (this.probeSeeded) {
-      const stride = this.settings.preset === 'medium' ? 6 : 3;
-      if (++this.probeTick % stride !== 0) return;
+      const stride = this.settings.preset === 'medium' ? 10 : this.settings.preset === 'high' ? 6 : 4;
+      if (++this.probeTick % stride !== 0) return false;
     }
+    this.lastProbeRan = true;
     const prevTarget = this.renderer.getRenderTarget();
+    const prevAuto = this.renderer.shadowMap.autoUpdate;
+    this.renderer.shadowMap.autoUpdate = false;
     const prevA = hideA ? hideA.visible : false;
     const prevB = hideB ? hideB.visible : false;
     if (hideA) hideA.visible = false;
@@ -513,7 +527,6 @@ export class GameRenderer {
     this.probeCam.position.set(x, y + 1.05, z);
     this.probeCam.updateMatrixWorld(true);
     if (!this.probeSeeded) {
-      // Seed full 360° cubemap once so initial car & chrome reflections show sky + trees immediately!
       this.probeCam.update(this.renderer, this.scene);
       this.probeSeeded = true;
       this.probeFace = 0;
@@ -529,6 +542,8 @@ export class GameRenderer {
     if (hideA) hideA.visible = prevA;
     if (hideB) hideB.visible = prevB;
     this.renderer.setRenderTarget(prevTarget);
+    this.renderer.shadowMap.autoUpdate = prevAuto;
+    return true;
   }
 
   private setupComposer(): void {
@@ -555,8 +570,8 @@ export class GameRenderer {
     const bloomPass = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
       this.settings.bloomEnabled ? this.profile.bloomStrength : 0,
-      0.24,
-      2.08
+      0.22,
+      2.20
     );
     bloomPass.enabled = this.settings.bloomEnabled;
     composer.addPass(bloomPass);
@@ -729,15 +744,44 @@ export class GameRenderer {
     if (this.filmPass) {
       this.filmPass.uniforms.uTime.value = this.elapsedSec;
     }
+    // Refresh shadow maps strictly once per main camera render pass (zero duplicate passes inside probe/planar!)
+    if (this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     const hasActivePost =
       this.settings.postFxEnabled &&
-      (this.profile.bloomEnabled || this.profile.aoEnabled || this.profile.smaaEnabled || this.profile.motionBlurEnabled || this.settings.lensDistortionEnabled);
+      ((this.settings.bloomEnabled && this.profile.bloomEnabled) ||
+        this.profile.aoEnabled ||
+        (this.profile.smaaEnabled && this.settings.aa !== 'off') ||
+        this.profile.motionBlurEnabled ||
+        this.settings.lensDistortionEnabled);
     if (this.composer && hasActivePost) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
     }
     this.prevViewProj.copy(this.currViewProj);
+  }
+
+  public getPerfStats(): {
+    drawCalls: number;
+    triangles: number;
+    geometries: number;
+    textures: number;
+    width: number;
+    height: number;
+    shadows: boolean;
+  } {
+    const info = this.renderer.info;
+    return {
+      drawCalls: info.render.calls,
+      triangles: info.render.triangles,
+      geometries: info.memory.geometries,
+      textures: info.memory.textures,
+      width: this.renderSize.width,
+      height: this.renderSize.height,
+      shadows: this.renderer.shadowMap.enabled,
+    };
   }
 
   public dispose(): void {

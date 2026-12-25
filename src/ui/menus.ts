@@ -11,8 +11,6 @@ import {
 } from '../storage';
 import {
   CAR_CATALOG,
-  DEFAULT_SEAT_BASE,
-  DEFAULT_SEAT_SPEED,
   DEFAULT_TUNING,
   RIM_STYLES,
   UNAVAILABLE_REQUESTED_CARS,
@@ -25,6 +23,15 @@ import {
   type StoredSettings,
   type WeatherMode,
 } from '../types';
+import {
+  estimateExportSizeMb,
+  probeMp4Capabilities,
+  type CodecProbeResult,
+  type ExportCamera,
+  type ExportFps,
+  type ExportOptions,
+  type ExportResolution,
+} from '../core/replay';
 
 export interface MenuCallbacks {
   onStartMode: (mode: GameMode) => void;
@@ -34,9 +41,14 @@ export interface MenuCallbacks {
   onSettingsChanged: (settings: StoredSettings) => void;
   onToggleRecord: () => void;
   onToggleFullscreen: () => void;
+  getReplayStats: () => { recording: boolean; durationSec: number; samples: number };
+  onStartReplayCapture: () => void;
+  onStopReplayCapture: () => void;
+  onExportReplayMp4: (opts: ExportOptions) => Promise<void>;
+  onFallbackLiveRecord: () => void;
 }
 
-type ActiveModal = 'none' | 'pause' | 'settings' | 'leaderboard' | 'stereo' | 'finish';
+type ActiveModal = 'none' | 'pause' | 'settings' | 'leaderboard' | 'stereo' | 'finish' | 'export';
 
 export class MenuSystem {
   public readonly el: HTMLDivElement;
@@ -49,8 +61,16 @@ export class MenuSystem {
   private returnModal: ActiveModal = 'none';
   private activeModal: ActiveModal = 'none';
   private selectedMode: GameMode = 'rally';
-  private settingsTab: 'garage' | 'graphics' | 'tune' | 'controls' | 'audio' | 'seat' = 'graphics';
-  private seatTab: 'base' | 'speed' = 'base';
+  private settingsTab: 'garage' | 'graphics' | 'tune' | 'controls' | 'audio' = 'graphics';
+  private exportFps: ExportFps = 30;
+  private exportRes: ExportResolution = '720p';
+  private exportCam: ExportCamera = 'cinematic';
+  private exportHud = false;
+  private exportProgress = 0;
+  private exportStatus = '';
+  private exporting = false;
+  private exportAbort: AbortController | null = null;
+  private codecProbe: CodecProbeResult | null = null;
   private boardTab: 'players' | GameMode = 'rally';
   private boardSearch = '';
   private boardStatus = '';
@@ -70,34 +90,24 @@ export class MenuSystem {
 
     this.el = document.createElement('div');
 
-    // Prerecorded cinematic showcase video (VP9 WebM primary + Main-profile BT.709 MP4 fallback; zero live GPU load on homepage!)
+    // Prerecorded motorsport-graded showcase video (loads ONE supported source lazily; zero live GPU load on homepage!)
     this.menuVideo = document.createElement('video');
     this.menuVideo.className = 'menu-bg-video';
     this.menuVideo.autoplay = true;
     this.menuVideo.loop = true;
     this.menuVideo.muted = true;
     this.menuVideo.playsInline = true;
-    this.menuVideo.preload = 'auto';
+    this.menuVideo.preload = 'none';
     this.menuVideo.style.display = 'none';
     if (!window.location.search.includes('showcase=1')) {
       this.menuVideo.poster = './video/menu-poster.jpg';
-      const webmSrc = document.createElement('source');
-      webmSrc.src = './video/menu-showcase.webm';
-      webmSrc.type = 'video/webm';
-      const mp4Src = document.createElement('source');
-      mp4Src.src = './video/menu-showcase.mp4';
-      mp4Src.type = 'video/mp4';
-      const hideOnBroken = () => {
-        this.menuVideo.style.display = 'none';
-      };
-      this.menuVideo.addEventListener('error', hideOnBroken);
-      mp4Src.addEventListener('error', hideOnBroken);
       this.menuVideo.addEventListener('playing', () => {
         this.menuVideo.style.opacity = '1';
       });
-      this.menuVideo.append(webmSrc, mp4Src);
+      this.menuVideo.addEventListener('error', this.onMenuVideoError);
     }
     this.el.appendChild(this.menuVideo);
+    document.addEventListener('visibilitychange', this.onDocVisibilityChange);
 
     // Loading screen
     this.loadingEl = document.createElement('div');
@@ -141,19 +151,71 @@ export class MenuSystem {
     this.renderMainMenu();
   }
 
+  private menuVideoWantVisible = false;
+  private menuVideoSourceStep: 'none' | 'webm' | 'mp4' | 'failed' = 'none';
+
+  private ensureMenuVideoSource(): boolean {
+    if (this.menuVideoSourceStep === 'failed') return false;
+    if (this.menuVideoSourceStep !== 'none') return true;
+    const canWebm = Boolean(this.menuVideo.canPlayType('video/webm; codecs="vp9"'));
+    if (canWebm) {
+      this.menuVideoSourceStep = 'webm';
+      this.menuVideo.src = './video/menu-showcase.webm';
+    } else if (this.menuVideo.canPlayType('video/mp4; codecs="avc1.4D401F"') || this.menuVideo.canPlayType('video/mp4')) {
+      this.menuVideoSourceStep = 'mp4';
+      this.menuVideo.src = './video/menu-showcase.mp4';
+    } else {
+      this.menuVideoSourceStep = 'failed';
+      return false;
+    }
+    this.menuVideo.load();
+    return true;
+  }
+
+  private onMenuVideoError = (): void => {
+    if (this.menuVideoSourceStep === 'webm') {
+      // Single clean fallback to H.264 MP4 if VP9 decode fails
+      this.menuVideoSourceStep = 'mp4';
+      this.menuVideo.src = './video/menu-showcase.mp4';
+      this.menuVideo.load();
+      if (this.menuVideoWantVisible && !document.hidden) {
+        this.menuVideo.play().catch(() => {});
+      }
+      return;
+    }
+    this.menuVideoSourceStep = 'failed';
+    this.menuVideo.style.display = 'none';
+  };
+
+  private onDocVisibilityChange = (): void => {
+    if (document.hidden) {
+      this.menuVideo.pause();
+    } else if (this.menuVideoWantVisible && this.menuVideoSourceStep !== 'failed') {
+      this.menuVideo.play().catch(() => {});
+    }
+  };
+
   public setShowMainMenu(show: boolean): void {
     this.menuLayer.style.display = show ? 'flex' : 'none';
-    this.setMenuVideoVisible(show && this.activeModal !== 'settings');
+    this.setMenuVideoVisible(show && this.activeModal !== 'settings' && this.activeModal !== 'leaderboard' && this.activeModal !== 'export');
     if (show) this.renderMainMenu();
   }
 
   public setMenuVideoVisible(show: boolean): void {
-    const allowed = show && !window.location.search.includes('showcase=1');
+    const allowed = show && !window.location.search.includes('showcase=1') && this.menuVideoSourceStep !== 'failed';
+    this.menuVideoWantVisible = allowed;
     const next = allowed ? 'block' : 'none';
-    if (this.menuVideo.style.display === next) return;
+    if (this.menuVideo.style.display === next) {
+      if (allowed && !document.hidden && this.menuVideo.paused) {
+        this.menuVideo.play().catch(() => {});
+      }
+      return;
+    }
     this.menuVideo.style.display = next;
     if (allowed) {
-      this.menuVideo.play().catch(() => {});
+      if (this.ensureMenuVideoSource() && !document.hidden) {
+        this.menuVideo.play().catch(() => {});
+      }
     } else {
       this.menuVideo.pause();
     }
@@ -163,8 +225,18 @@ export class MenuSystem {
     return this.activeModal;
   }
 
+  public openExportModal(): void {
+    this.openModal('export');
+    if (!this.codecProbe) {
+      void probeMp4Capabilities().then((r) => {
+        this.codecProbe = r;
+        if (this.activeModal === 'export') this.renderModal();
+      });
+    }
+  }
+
   public openModal(modal: ActiveModal): void {
-    if (modal === 'settings' || modal === 'leaderboard' || modal === 'stereo') {
+    if (modal === 'settings' || modal === 'leaderboard' || modal === 'stereo' || modal === 'export') {
       if (this.activeModal === 'pause') this.returnModal = 'pause';
       else if (this.activeModal === 'none') this.returnModal = 'none';
     }
@@ -193,6 +265,8 @@ export class MenuSystem {
   }
 
   public dispose(): void {
+    document.removeEventListener('visibilitychange', this.onDocVisibilityChange);
+    this.menuVideo.removeEventListener('error', this.onMenuVideoError);
     if (this.loadingHideTimer !== null) {
       window.clearTimeout(this.loadingHideTimer);
       this.loadingHideTimer = null;
@@ -295,7 +369,7 @@ export class MenuSystem {
         </div>
         <div class="menu-bottom-right">
           <button class="menu-util-btn" data-act="stereo">Audio</button>
-          <button class="menu-util-btn" data-act="record">Record</button>
+          <button class="menu-util-btn" data-act="record">Replay / MP4</button>
           <span class="menu-credit" data-el="dev-credit">Dev: <strong>Phoenix</strong></span>
         </div>
       </footer>
@@ -323,7 +397,7 @@ export class MenuSystem {
     });
     this.menuLayer.querySelector('[data-act="board"]')?.addEventListener('click', () => this.openModal('leaderboard'));
     this.menuLayer.querySelector('[data-act="stereo"]')?.addEventListener('click', () => this.toggleStereo());
-    this.menuLayer.querySelector('[data-act="record"]')?.addEventListener('click', () => this.cb.onToggleRecord());
+    this.menuLayer.querySelector('[data-act="record"]')?.addEventListener('click', () => this.openExportModal());
     this.menuLayer.querySelector('[data-act="fs"]')?.addEventListener('click', () => this.cb.onToggleFullscreen());
     this.menuLayer.querySelector('[data-act="name"]')?.addEventListener('click', () => {
       this.boardTab = 'players';
@@ -360,7 +434,7 @@ export class MenuSystem {
             <button class="secondary-btn" data-act="stereo">USB Stereo (O)</button>
           </div>
           <div class="btn-row" style="margin-top:10px">
-            <button class="secondary-btn" data-act="record">Record run (V)</button>
+            <button class="secondary-btn" data-act="record">Replay / MP4 (V)</button>
             <button class="secondary-btn" data-act="menu">Menu</button>
           </div>
         </div>
@@ -370,7 +444,7 @@ export class MenuSystem {
       backdrop.querySelector('[data-act="restart"]')?.addEventListener('click', () => this.cb.onRestart());
       backdrop.querySelector('[data-act="settings"]')?.addEventListener('click', () => this.openModal('settings'));
       backdrop.querySelector('[data-act="stereo"]')?.addEventListener('click', () => this.openModal('stereo'));
-      backdrop.querySelector('[data-act="record"]')?.addEventListener('click', () => this.cb.onToggleRecord());
+      backdrop.querySelector('[data-act="record"]')?.addEventListener('click', () => this.openExportModal());
       backdrop.querySelector('[data-act="menu"]')?.addEventListener('click', () => this.cb.onReturnToMenu());
     } else if (this.activeModal === 'finish') {
       const f = this.finishSummary;
@@ -591,6 +665,147 @@ export class MenuSystem {
         this.settings.audio.stereoVolume = Number((e.target as HTMLInputElement).value) / 100;
         this.cb.onSettingsChanged(this.settings);
       });
+    } else if (this.activeModal === 'export') {
+      const rs = this.cb.getReplayStats();
+      const dur = rs.durationSec;
+      const estMb = estimateExportSizeMb(Math.max(1, dur), this.exportRes, this.exportFps);
+      const probe = this.codecProbe;
+      const fpsList: ExportFps[] = [30, 60, 90, 120];
+      const supportText = !probe
+        ? 'Probing browser MP4 codec support...'
+        : probe.webCodecsMp4
+        ? `WebCodecs H.264 MP4 supported (${probe.supportedFps.join('/')} fps)`
+        : `${probe.reason ?? 'MP4 WebCodecs unavailable'}${probe.mediaRecorderWebmMime ? ' · Live WebM fallback available' : ''}`;
+      backdrop.innerHTML = `
+        <div class="modal">
+          <div class="modal-header">
+            <div class="modal-title">Replay &amp; MP4 Export</div>
+            <button class="text-btn" data-act="close">Close (Esc)</button>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Replay buffer</span>
+            <span class="setting-val">${rs.recording ? `REC · ${dur.toFixed(1)} s` : dur > 0.2 ? `${dur.toFixed(1)} s (${rs.samples} samples)` : 'Empty'}</span>
+          </div>
+          <div class="btn-row" style="margin-bottom:12px">
+            ${rs.recording
+              ? '<button class="primary-btn" data-act="rep-stop">Stop capture</button>'
+              : '<button class="secondary-btn" data-act="rep-start">Start replay capture</button>'}
+            <button class="secondary-btn" data-act="live-fb" title="Low-impact MediaRecorder fallback">Live capture</button>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Frame rate</span>
+            <div class="seg-group">
+              ${fpsList.map((f) => {
+                const ok = !probe || probe.supportedFps.includes(f);
+                return `<button class="seg-btn ${this.exportFps === f ? 'active' : ''}" data-efps="${f}" ${ok ? '' : 'disabled title="Not reported supported by this browser"'}>${f}</button>`;
+              }).join('')}
+            </div>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Resolution</span>
+            <div class="seg-group">
+              ${(['540p', '720p', '1080p'] as ExportResolution[]).map((r) => `<button class="seg-btn ${this.exportRes === r ? 'active' : ''}" data-eres="${r}">${r}</button>`).join('')}
+            </div>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Camera</span>
+            <div class="seg-group seg-wrap">
+              ${(['cinematic', 'chase', 'hood', 'orbit'] as ExportCamera[]).map((c) => `<button class="seg-btn ${this.exportCam === c ? 'active' : ''}" data-ecam="${c}">${c}</button>`).join('')}
+            </div>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">HUD</span>
+            <div class="seg-group">
+              <button class="seg-btn ${!this.exportHud ? 'active' : ''}" data-ehud="0">Hide HUD</button>
+              <button class="seg-btn ${this.exportHud ? 'active' : ''}" data-ehud="1">Include HUD</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">Estimate</span>
+            <span class="setting-val">${dur > 0.2 ? `~${estMb} MB · Video only` : 'Drive to capture'}</span>
+          </div>
+          <div style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin:6px 0 12px">${this.escapeHtml(supportText)}</div>
+          ${this.exporting ? `
+            <div class="loading-bar" style="width:100%;margin-bottom:8px"><div class="loading-bar-fill" style="width:${Math.round(this.exportProgress * 100)}%"></div></div>
+            <div style="font-family:var(--font-mono);font-size:10px;color:var(--amber);margin-bottom:10px">${this.escapeHtml(this.exportStatus)}</div>
+          ` : this.exportStatus ? `<div style="font-family:var(--font-mono);font-size:10px;color:var(--text-dim);margin-bottom:10px">${this.escapeHtml(this.exportStatus)}</div>` : ''}
+          <div class="btn-row">
+            ${this.exporting
+              ? '<button class="secondary-btn" data-act="exp-cancel">Cancel export</button>'
+              : `<button class="primary-btn" data-act="exp-go" ${dur < 0.5 || (probe && !probe.webCodecsMp4) ? 'disabled' : ''}>Export MP4 (${this.exportFps} fps)</button>`}
+          </div>
+        </div>
+      `;
+      backdrop.querySelector('[data-act="close"]')?.addEventListener('click', () => this.openModal(this.returnModal));
+      backdrop.querySelector('[data-act="rep-start"]')?.addEventListener('click', () => {
+        this.cb.onStartReplayCapture();
+        this.exportStatus = 'Capturing lightweight 60 Hz replay while you drive (press V to stop & export).';
+        this.renderModal();
+      });
+      backdrop.querySelector('[data-act="rep-stop"]')?.addEventListener('click', () => {
+        this.cb.onStopReplayCapture();
+        this.exportStatus = 'Replay stopped. Choose FPS/resolution and click Export MP4.';
+        this.renderModal();
+      });
+      backdrop.querySelector('[data-act="live-fb"]')?.addEventListener('click', () => {
+        this.openModal(this.returnModal);
+        this.cb.onFallbackLiveRecord();
+      });
+      backdrop.querySelectorAll('[data-efps]').forEach((b) =>
+        b.addEventListener('click', () => {
+          this.exportFps = Number((b as HTMLElement).dataset.efps) as ExportFps;
+          this.renderModal();
+        })
+      );
+      backdrop.querySelectorAll('[data-eres]').forEach((b) =>
+        b.addEventListener('click', () => {
+          this.exportRes = (b as HTMLElement).dataset.eres as ExportResolution;
+          this.renderModal();
+        })
+      );
+      backdrop.querySelectorAll('[data-ecam]').forEach((b) =>
+        b.addEventListener('click', () => {
+          this.exportCam = (b as HTMLElement).dataset.ecam as ExportCamera;
+          this.renderModal();
+        })
+      );
+      backdrop.querySelectorAll('[data-ehud]').forEach((b) =>
+        b.addEventListener('click', () => {
+          this.exportHud = (b as HTMLElement).dataset.ehud === '1';
+          this.renderModal();
+        })
+      );
+      backdrop.querySelector('[data-act="exp-cancel"]')?.addEventListener('click', () => {
+        this.exportAbort?.abort();
+      });
+      backdrop.querySelector('[data-act="exp-go"]')?.addEventListener('click', async () => {
+        this.exporting = true;
+        this.exportProgress = 0;
+        this.exportStatus = 'Starting H.264 MP4 encoder...';
+        this.exportAbort = new AbortController();
+        this.renderModal();
+        try {
+          await this.cb.onExportReplayMp4({
+            fps: this.exportFps,
+            resolution: this.exportRes,
+            camera: this.exportCam,
+            includeHud: this.exportHud,
+            signal: this.exportAbort.signal,
+            onProgress: (pct, label) => {
+              this.exportProgress = pct;
+              this.exportStatus = label;
+              if (this.activeModal === 'export') this.renderModal();
+            },
+          });
+          this.exportStatus = `Export complete (${this.exportRes} @ ${this.exportFps} fps MP4).`;
+        } catch (err) {
+          this.exportStatus = err instanceof Error ? err.message : 'MP4 export failed.';
+        } finally {
+          this.exporting = false;
+          this.exportAbort = null;
+          if (this.activeModal === 'export') this.renderModal();
+        }
+      });
     } else if (this.activeModal === 'settings') {
       backdrop.innerHTML = this.buildSettingsHtml();
       this.wireSettingsEvents(backdrop);
@@ -653,75 +868,78 @@ export class MenuSystem {
       const weatherOpts: WeatherMode[] = ['rain', 'foggy', 'snow', 'clear'];
       const reflOpts: Array<{ label: string; val: number }> = [
         { label: 'Off', val: 0 },
-        { label: '0.25x', val: 0.25 },
-        { label: '0.35x', val: 0.35 },
-        { label: '0.5x', val: 0.5 },
+        { label: 'Low', val: 0.25 },
+        { label: 'Med', val: 0.30 },
+        { label: 'High', val: 0.42 },
       ];
       const scaleOpts = [0.75, 0.85, 1.0];
       body = `
         <div class="setting-row">
-          <span class="setting-label">Weather</span>
+          <span class="setting-label" title="Stage weather and surface wetness">Weather</span>
           <div class="seg-group">
             ${weatherOpts.map((w) => `<button class="seg-btn ${s.weather === w ? 'active' : ''}" data-wx="${w}">${w}</button>`).join('')}
           </div>
         </div>
         <div class="setting-row">
-          <span class="setting-label">Hardware preset</span>
+          <span class="setting-label" title="Balanced performance preset">Preset</span>
           <div class="seg-group seg-wrap">
-            <button class="seg-btn ${g.preset === 'high' ? 'active' : ''}" data-hw-preset="high">High Quality</button>
-            <button class="seg-btn ${g.preset === 'medium' ? 'active' : ''}" data-hw-preset="balanced">HD 520 Balanced</button>
-            <button class="seg-btn ${g.preset === 'low' ? 'active' : ''}" data-hw-preset="maxfps">Max FPS</button>
+            <button class="seg-btn ${g.preset === 'low' ? 'active' : ''}" data-hw-preset="maxfps" title="Lowest GPU load">Performance</button>
+            <button class="seg-btn ${g.preset === 'medium' ? 'active' : ''}" data-hw-preset="balanced" title="Default visuals and speed">Balanced</button>
+            <button class="seg-btn ${g.preset === 'high' ? 'active' : ''}" data-hw-preset="high" title="Higher resolution and lighting">Quality</button>
           </div>
         </div>
         <div class="setting-row">
-          <span class="setting-label">Render distance</span>
-          <input type="range" min="150" max="800" step="25" value="${g.renderDistance}" data-r="renderDistance" />
-          <span class="setting-val">${g.renderDistance} m</span>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Internal render scale</span>
-          <div class="seg-group">
-            ${scaleOpts.map((sc) => `<button class="seg-btn ${Math.abs(g.renderScale - sc) < 0.04 ? 'active' : ''}" data-rscale="${sc}">${sc.toFixed(2)}x</button>`).join('')}
-          </div>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Wet road reflections</span>
-          <div class="seg-group">
-            ${reflOpts.map((r) => `<button class="seg-btn ${Math.abs(g.roadReflectionScale - r.val) < 0.04 ? 'active' : ''}" data-refl="${r.val}">${r.label}</button>`).join('')}
-          </div>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Night shadows</span>
-          <div class="seg-group">
-            <button class="seg-btn ${g.nightShadowMode === 'ao' ? 'active' : ''}" data-shmode="ao">Soft AO</button>
-            <button class="seg-btn ${g.nightShadowMode === 'dynamic' ? 'active' : ''}" data-shmode="dynamic">Streetlight + AO</button>
-          </div>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Foliage density</span>
-          <input type="range" min="35" max="100" step="5" value="${Math.round(g.foliageDensity * 100)}" data-r="foliageDensity" />
-          <span class="setting-val">${Math.round(g.foliageDensity * 100)}%</span>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Rain streak count</span>
-          <input type="range" min="600" max="3800" step="200" value="${g.rainCount}" data-r="rainCount" />
-          <span class="setting-val">${g.rainCount}</span>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Post-FX</span>
-          <div class="seg-group seg-wrap">
-            <button class="seg-btn ${g.bloomEnabled ? 'active' : ''}" data-toggle="bloomEnabled">Bloom</button>
-            <button class="seg-btn ${g.aa !== 'off' ? 'active' : ''}" data-toggle-smaa="1">SMAA</button>
-            <button class="seg-btn ${g.lensDistortionEnabled ? 'active' : ''}" data-toggle="lensDistortionEnabled">Lens</button>
-          </div>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">HUD &amp; touch</span>
+          <span class="setting-label">Display</span>
           <div class="seg-group">
             <button class="seg-btn ${g.showHud ? 'active' : ''}" data-toggle="showHud">HUD</button>
             <button class="seg-btn ${g.showTouchControls ? 'active' : ''}" data-toggle="showTouchControls">Touch</button>
           </div>
         </div>
+        <details class="adv-details">
+          <summary>Advanced</summary>
+          <div class="setting-row">
+            <span class="setting-label" title="Draw distance and fog falloff">Draw distance</span>
+            <input type="range" min="150" max="800" step="25" value="${g.renderDistance}" data-r="renderDistance" />
+            <span class="setting-val">${g.renderDistance} m</span>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label" title="Internal pixel resolution multiplier">Render scale</span>
+            <div class="seg-group">
+              ${scaleOpts.map((sc) => `<button class="seg-btn ${Math.abs(g.renderScale - sc) < 0.04 ? 'active' : ''}" data-rscale="${sc}">${sc.toFixed(2)}x</button>`).join('')}
+            </div>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label" title="Wet road reflection target resolution">Reflections</span>
+            <div class="seg-group">
+              ${reflOpts.map((r) => `<button class="seg-btn ${Math.abs(g.roadReflectionScale - r.val) < 0.04 ? 'active' : ''}" data-refl="${r.val}">${r.label}</button>`).join('')}
+            </div>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label" title="Contact ambient occlusion or dynamic shadows">Shadows</span>
+            <div class="seg-group">
+              <button class="seg-btn ${g.nightShadowMode === 'ao' ? 'active' : ''}" data-shmode="ao">Contact AO</button>
+              <button class="seg-btn ${g.nightShadowMode === 'dynamic' ? 'active' : ''}" data-shmode="dynamic">Dynamic</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label" title="Roadside trees and brush density">Foliage</span>
+            <input type="range" min="35" max="100" step="5" value="${Math.round(g.foliageDensity * 100)}" data-r="foliageDensity" />
+            <span class="setting-val">${Math.round(g.foliageDensity * 100)}%</span>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label" title="Rain and snow particle count">Precipitation</span>
+            <input type="range" min="600" max="3200" step="200" value="${g.rainCount}" data-r="rainCount" />
+            <span class="setting-val">${g.rainCount}</span>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label" title="Optional screen-space passes">Post-FX</span>
+            <div class="seg-group seg-wrap">
+              <button class="seg-btn ${g.bloomEnabled ? 'active' : ''}" data-toggle="bloomEnabled">Bloom</button>
+              <button class="seg-btn ${g.aa !== 'off' ? 'active' : ''}" data-toggle-smaa="1">SMAA</button>
+              <button class="seg-btn ${g.lensDistortionEnabled ? 'active' : ''}" data-toggle="lensDistortionEnabled">Lens</button>
+            </div>
+          </div>
+        </details>
       `;
     } else if (this.settingsTab === 'tune') {
       const t = s.tuning;
@@ -829,50 +1047,14 @@ export class MenuSystem {
           <span>Cycle weather (Rain / Foggy / Snow / Clear)</span><code>G</code>
           <span>Wipers</span><code>E</code>
           <span>Headlights / High / Off</span><code>L</code>
+          <span>Camera cycle (incl. Cinematic)</span><code>C · 1 Chase</code>
           <span>Left / Right blinker / Hazard</span><code>Z · X · T</code>
           <span>Post-processing FX toggle</span><code>B</code>
           <span>Look around / Orbit zoom</span><code>Drag · Wheel</code>
-          <span>Zoom to retro stereo / console</span><code>Hold I</code>
           <span>USB Stereo / Play / Track</span><code>O · K · [ ]</code>
-          <span>Record run (WebM)</span><code>V</code>
+          <span>Replay / MP4 Export</span><code>V</code>
           <span>Mute · HUD · Fullscreen</span><code>M · H · F</code>
           <span>Pause · Restart</span><code>Esc/P · R</code>
-        </div>
-      `;
-    } else {
-      const seat = this.seatTab === 'base' ? s.seatBase : s.seatAtSpeed;
-      body = `
-        <div class="tabs" style="margin-top:-6px">
-          <button class="tab-btn ${this.seatTab === 'base' ? 'active' : ''}" data-stab="base">Seat</button>
-          <button class="tab-btn ${this.seatTab === 'speed' ? 'active' : ''}" data-stab="speed">At speed</button>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Focal length</span>
-          <input type="range" min="14" max="42" step="0.5" value="${seat.focalLengthMm}" data-seat="focalLengthMm" />
-          <span class="setting-val">${seat.focalLengthMm.toFixed(1)} mm</span>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Left / right</span>
-          <input type="range" min="-20" max="20" step="1" value="${Math.round(seat.offsetX * 100)}" data-seat="offsetX" />
-          <span class="setting-val">${Math.round(seat.offsetX * 100)} cm</span>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Lower / higher</span>
-          <input type="range" min="-15" max="15" step="1" value="${Math.round(seat.offsetY * 100)}" data-seat="offsetY" />
-          <span class="setting-val">${Math.round(seat.offsetY * 100)} cm</span>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Back / forward</span>
-          <input type="range" min="-20" max="20" step="1" value="${Math.round(seat.offsetZ * 100)}" data-seat="offsetZ" />
-          <span class="setting-val">${Math.round(seat.offsetZ * 100)} cm</span>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">View tilt</span>
-          <input type="range" min="-10" max="12" step="0.5" value="${seat.tiltDeg}" data-seat="tiltDeg" />
-          <span class="setting-val">${seat.tiltDeg > 0 ? '+' : ''}${seat.tiltDeg.toFixed(1)}°</span>
-        </div>
-        <div class="btn-row">
-          <button class="secondary-btn" data-act="seat-reset">Reset seat</button>
         </div>
       `;
     }
@@ -889,7 +1071,6 @@ export class MenuSystem {
           <button class="tab-btn ${this.settingsTab === 'tune' ? 'active' : ''}" data-tab="tune">Tune</button>
           <button class="tab-btn ${this.settingsTab === 'audio' ? 'active' : ''}" data-tab="audio">Audio</button>
           <button class="tab-btn ${this.settingsTab === 'controls' ? 'active' : ''}" data-tab="controls">Controls</button>
-          <button class="tab-btn ${this.settingsTab === 'seat' ? 'active' : ''}" data-tab="seat">Seat</button>
         </div>
         ${body}
         <div class="modal-dev-credit">Developed by <strong>Phoenix</strong> · Rain Rally Night Ride</div>
@@ -905,12 +1086,6 @@ export class MenuSystem {
     root.querySelectorAll('[data-tab]').forEach((b) =>
       b.addEventListener('click', () => {
         this.settingsTab = (b as HTMLElement).dataset.tab as typeof this.settingsTab;
-        this.renderModal();
-      })
-    );
-    root.querySelectorAll('[data-stab]').forEach((b) =>
-      b.addEventListener('click', () => {
-        this.seatTab = (b as HTMLElement).dataset.stab as 'base' | 'speed';
         this.renderModal();
       })
     );
@@ -973,17 +1148,17 @@ export class MenuSystem {
         const mode = (b as HTMLElement).dataset.hwPreset;
         const g = this.settings.graphics;
         if (mode === 'high') {
-          g.preset = 'high'; g.renderScale = 1.0; g.renderDistance = 420; g.roadReflectionScale = 0.5;
-          g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.92; g.rainCount = 3000;
+          g.preset = 'high'; g.renderScale = 1.0; g.renderDistance = 360; g.roadReflectionScale = 0.42;
+          g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.90; g.rainCount = 2200;
           g.bloomEnabled = true; g.lensDistortionEnabled = true; g.aa = '2x'; g.resPreset = '1080p';
         } else if (mode === 'maxfps') {
           g.preset = 'low'; g.renderScale = 0.75; g.renderDistance = 200; g.roadReflectionScale = 0;
-          g.nightShadowMode = 'ao'; g.foliageDensity = 0.50; g.rainCount = 1000;
+          g.nightShadowMode = 'ao'; g.foliageDensity = 0.48; g.rainCount = 800;
           g.bloomEnabled = false; g.lensDistortionEnabled = false; g.aa = 'off'; g.resPreset = 'low';
         } else {
-          g.preset = 'medium'; g.renderScale = 0.85; g.renderDistance = 320; g.roadReflectionScale = 0.35;
-          g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.78; g.rainCount = 2200;
-          g.bloomEnabled = true; g.lensDistortionEnabled = true; g.aa = '2x'; g.resPreset = '720p';
+          g.preset = 'medium'; g.renderScale = 0.85; g.renderDistance = 300; g.roadReflectionScale = 0.30;
+          g.nightShadowMode = 'dynamic'; g.foliageDensity = 0.72; g.rainCount = 1500;
+          g.bloomEnabled = true; g.lensDistortionEnabled = false; g.aa = '2x'; g.resPreset = '720p';
         }
         this.cb.onSettingsChanged(this.settings);
         this.renderModal();
@@ -1061,33 +1236,6 @@ export class MenuSystem {
         this.cb.onSettingsChanged(this.settings);
       })
     );
-    root.querySelectorAll('[data-seat]').forEach((el) =>
-      el.addEventListener('input', (e) => {
-        const key = (el as HTMLElement).dataset.seat as keyof StoredSettings['seatBase'];
-        const raw = Number((e.target as HTMLInputElement).value);
-        const seat = this.seatTab === 'base' ? this.settings.seatBase : this.settings.seatAtSpeed;
-        if (key === 'offsetX' || key === 'offsetY' || key === 'offsetZ') {
-          seat[key] = raw / 100;
-          const lbl = (e.target as HTMLElement).nextElementSibling;
-          if (lbl) lbl.textContent = `${raw} cm`;
-        } else if (key === 'focalLengthMm') {
-          seat[key] = raw;
-          const lbl = (e.target as HTMLElement).nextElementSibling;
-          if (lbl) lbl.textContent = `${raw.toFixed(1)} mm`;
-        } else {
-          seat[key] = raw;
-          const lbl = (e.target as HTMLElement).nextElementSibling;
-          if (lbl) lbl.textContent = `${raw > 0 ? '+' : ''}${raw.toFixed(1)}°`;
-        }
-        this.cb.onSettingsChanged(this.settings);
-      })
-    );
-    root.querySelector('[data-act="seat-reset"]')?.addEventListener('click', () => {
-      this.settings.seatBase = { ...DEFAULT_SEAT_BASE };
-      this.settings.seatAtSpeed = { ...DEFAULT_SEAT_SPEED };
-      this.cb.onSettingsChanged(this.settings);
-      this.renderModal();
-    });
   }
 
   private escapeHtml(str: string): string {

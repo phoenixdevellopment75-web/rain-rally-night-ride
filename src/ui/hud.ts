@@ -314,8 +314,6 @@ export class HudOverlay {
 
     // Camera, weather, graphics preset, FX, drivetrain pills & record indicator
     this.camBtn.textContent = t.cameraMode;
-    this.keybindEl.classList.toggle('in-cockpit', false);
-    this.rightEl.classList.toggle('in-cockpit', false);
     this.wxBtn.textContent = t.weather.toUpperCase();
     this.resBtn.textContent = t.resPreset;
     this.fpsPillEl.textContent = `${t.fps} FPS · ${t.frameMs.toFixed(0)}ms`;
@@ -339,7 +337,7 @@ export class HudOverlay {
     } else if (t.isDrifting) {
       this.rightEl.innerHTML = `<div class="hud-drift">DRIFT ${Math.round(t.driftAngleDeg)}° · ${t.driftDistanceM.toFixed(1)} m</div>`;
     } else if (t.distanceM < 3 && t.speedKmh < 2) {
-      const snowNote = snowPct >= 2 ? ` · SNOW ${snowPct}%` : '';
+      const snowNote = snowPct >= 2 ? ` · ${t.weather === 'snow' ? 'SNOW' : 'MELTING'} ${snowPct}%` : '';
       this.rightEl.innerHTML = `<div class="hud-prompt hud-spawn-pill"><strong>W</strong> Gas · <strong>G</strong> Weather · <strong>C</strong> Cam${snowNote}</div>`;
     } else if (snowPct >= 2 && t.weather === 'snow') {
       this.rightEl.innerHTML = `<div class="hud-prompt">SNOW ACCUM ${snowPct}%</div>`;

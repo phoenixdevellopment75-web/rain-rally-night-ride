@@ -3,7 +3,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import type { BlinkerMode, CarDiagnostics, CarId, PaintFinish, RimStyleId, TuningConfig, WeatherMode } from '../types';
 import { DEFAULT_TUNING } from '../types';
-import { createCorvetteEmblemTexture, createLeatherPbr, createPlasticGrainPbr } from '../world/textures';
+import { createCorvetteEmblemTexture, createLeatherPbr, createPlasticGrainPbr, createTirePbr, type PbrTextureSet } from '../world/textures';
 import type { PhysicsState } from './physics';
 import { buildDetailedCaliper, buildRimAssemblyAsync, createBrakeRotorTexture, releaseGrab3dRimCache } from './rimsAndBrakes';
 
@@ -65,6 +65,24 @@ const CAMARO_Z28_MOUNTS: WheelMount[] = [
   { id: 'rl', isFront: false, isLeft: true, x: -0.771, y: 0.332, z: 1.331, radius: 0.332, width: 0.225 },
   { id: 'rr', isFront: false, isLeft: false, x: 0.771, y: 0.332, z: 1.331, radius: 0.332, width: 0.225 },
 ];
+
+// Calibrated per-car headlamp lens coordinates (left/right symmetric, car forward = -Z)
+const HEADLIGHT_ANCHORS: Record<CarId, { x: number; y: number; z: number; coneZ: number }> = {
+  corvette: { x: 0.66, y: 0.64, z: -2.02, coneZ: -2.08 },
+  'audi-a3-rally': { x: 0.68, y: 0.72, z: -1.96, coneZ: -2.06 },
+  'camaro-z28': { x: 0.70, y: 0.66, z: -2.14, coneZ: -2.20 },
+  'rally-hatch': { x: 0.64, y: 0.69, z: -1.98, coneZ: -2.04 },
+};
+
+export interface WheelContactPatch {
+  x: number;
+  y: number;
+  z: number;
+  side: -1 | 1;
+  isFront: boolean;
+  radius: number;
+  slipRatio: number;
+}
 
 interface FinishParams {
   metalness: number;
@@ -274,7 +292,6 @@ export class SportsCarModel {
   public readonly root = new THREE.Group();
   public readonly headlightRig = new THREE.Group();
   private headlightBody = new THREE.Group();
-  private cockpitHoodGroup = new THREE.Group();
   public readonly bodyGroup = new THREE.Group();
   private wheelRigs: WheelRig[] = [];
   private origSteeringWheel: THREE.Object3D | null = null;
@@ -346,12 +363,15 @@ export class SportsCarModel {
   private microFlakeTex: THREE.DataTexture;
   private emblemTex: THREE.CanvasTexture;
   private rotorTex: THREE.CanvasTexture;
+  private tirePbr: PbrTextureSet;
   private carSnowUniform = { value: 0.0 };
-  private bodyPrecipIM: THREE.InstancedMesh | null = null;
-  private readonly precipCount = 52;
-  private precipPhase = new Float32Array(52);
-  private precipSeed = new Float32Array(52 * 4);
-  private readonly tmpPrecipDummy = new THREE.Object3D();
+  private carRainUniform = { value: 1.0 };
+  private carSpeedUniform = { value: 0.0 };
+  private carLatGUniform = { value: 0.0 };
+  private carWaterTimeUniform = { value: 0.0 };
+  private tireWetUniform = { value: 0.72 };
+  private readonly tmpPatchPos = new THREE.Vector3();
+  private wheelSlipBuf: [number, number, number, number] = [0, 0, 0, 0];
   private beadTime = 0;
   private idleVibPhase = 0;
   public diagnostics: CarDiagnostics | null = null;
@@ -360,63 +380,23 @@ export class SportsCarModel {
   constructor() {
     this.root.add(this.bodyGroup);
     this.headlightRig.add(this.headlightBody);
-    this.cockpitHoodGroup.visible = false;
-    this.headlightBody.add(this.cockpitHoodGroup);
     this.beadNormalTex = createRainBeadNormalMap();
     this.microFlakeTex = this.createMicroFlakeNormalMap();
     this.emblemTex = createCorvetteEmblemTexture();
     this.rotorTex = createBrakeRotorTexture();
+    this.tirePbr = createTirePbr();
     this.createContactShadow();
     this.createShadowProxy();
     this.createLightingHardware();
-    this.createBodyPrecipitationPool();
-  }
-
-  private createBodyPrecipitationPool(): void {
-    // Soft radial/feathered droplet & snowflake texture (zero flat white paper rectangles!)
-    const c = document.createElement('canvas');
-    c.width = 64; c.height = 64;
-    const ctx = c.getContext('2d')!;
-    const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
-    g.addColorStop(0, 'rgba(240,247,255,0.85)');
-    g.addColorStop(0.42, 'rgba(210,228,248,0.38)');
-    g.addColorStop(1, 'rgba(180,208,240,0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, 64, 64);
-    const softTex = new THREE.CanvasTexture(c);
-    softTex.colorSpace = THREE.SRGBColorSpace;
-
-    const geo = new THREE.PlaneGeometry(0.022, 0.24);
-    geo.rotateX(-Math.PI / 2);
-    const mat = new THREE.MeshBasicMaterial({
-      map: softTex,
-      color: 0xdbe8f8,
-      transparent: true,
-      opacity: 0.30,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    const im = new THREE.InstancedMesh(geo, mat, this.precipCount);
-    im.frustumCulled = false;
-    for (let i = 0; i < this.precipCount; i++) {
-      this.precipPhase[i] = Math.random();
-      this.precipSeed[i * 4 + 0] = (Math.random() - 0.5) * 1.56;
-      this.precipSeed[i * 4 + 1] = -2.05 + Math.random() * 3.85;
-      this.precipSeed[i * 4 + 2] = Math.random();
-      this.precipSeed[i * 4 + 3] = 0.65 + Math.random() * 0.85;
-      this.tmpPrecipDummy.position.set(0, -10, 0);
-      this.tmpPrecipDummy.scale.setScalar(0);
-      this.tmpPrecipDummy.updateMatrix();
-      im.setMatrixAt(i, this.tmpPrecipDummy.matrix);
-    }
-    im.instanceMatrix.needsUpdate = true;
-    this.bodyPrecipIM = im;
-    this.bodyGroup.add(im);
   }
 
   private attachCarSnowShader(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial, strength = 0.88): void {
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uCarSnowAmt = this.carSnowUniform;
+      shader.uniforms.uCarRainAmt = this.carRainUniform;
+      shader.uniforms.uCarSpeedMs = this.carSpeedUniform;
+      shader.uniforms.uCarLatG = this.carLatGUniform;
+      shader.uniforms.uCarWaterTime = this.carWaterTimeUniform;
       shader.uniforms.uCarInvMat = this.carInvMatUniform;
       shader.vertexShader =
         `uniform mat4 uCarInvMat;\nvarying vec3 vCarWorldN;\nvarying vec3 vCarLocalP;\n` +
@@ -425,16 +405,16 @@ export class SportsCarModel {
           `#include <worldpos_vertex>\nvec4 _cwp = modelMatrix * vec4(transformed, 1.0);\nvCarLocalP = (uCarInvMat * _cwp).xyz;\nvCarWorldN = normalize(mat3(modelMatrix) * objectNormal);`
         );
       shader.fragmentShader =
-        `uniform float uCarSnowAmt;\nvarying vec3 vCarWorldN;\nvarying vec3 vCarLocalP;\n` +
+        `uniform float uCarSnowAmt, uCarRainAmt, uCarSpeedMs, uCarLatG, uCarWaterTime;\nvarying vec3 vCarWorldN;\nvarying vec3 vCarLocalP;\n` +
         `float _csHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }\n` +
         `float _csNoise(vec2 p) { vec2 i = floor(p); vec2 f = fract(p); f = f*f*(3.0-2.0*f); return mix(mix(_csHash(i), _csHash(i+vec2(1.0,0.0)), f.x), mix(_csHash(i+vec2(0.0,1.0)), _csHash(i+vec2(1.0,1.0)), f.x), f.y); }\n` +
         shader.fragmentShader.replace(
           '#include <color_fragment>',
           `#include <color_fragment>
            float _csMask = 0.0;
+           float _wetSheet = 0.0;
+           float _beadSpec = 0.0;
            if (uCarSnowAmt > 0.005) {
-             // Car-local coordinates lock snow tightly onto panels (zero texture swimming as car drives!)
-             // Noise fills in progressively as uCarSnowAmt builds 0 -> 1, and melts smoothly when leaving snow.
              float nMacro = _csNoise(vCarLocalP.xz * 2.6 + vec2(1.3, 0.7));
              float nFine = _csNoise(vCarLocalP.xz * 15.0 + 4.1);
              float patchField = nMacro * 0.62 + nFine * 0.38;
@@ -444,10 +424,34 @@ export class SportsCarModel {
              float extY = smoothstep(0.36, 0.62, vCarLocalP.y);
              _csMask = clamp(up * extY * coverage * uCarSnowAmt * ${strength.toFixed(2)}, 0.0, 0.86);
              diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.89, 0.96), _csMask);
+           }
+           // Surface-attached layered water beads, gravity drips & speed-driven sheeting (zero floating flat quads!)
+           if (uCarRainAmt > 0.01 && _csMask < 0.35) {
+             float isSide = 1.0 - smoothstep(0.42, 0.78, abs(vCarWorldN.y));
+             float spdStretch = 1.0 + clamp(uCarSpeedMs * 0.09, 0.0, 2.8);
+             vec2 horizFlow = vec2(vCarLocalP.x * 26.0 - vCarLocalP.z * uCarLatG * 0.35, vCarLocalP.z * (18.0 / spdStretch) - uCarWaterTime * (0.28 + uCarSpeedMs * 0.055));
+             vec2 sideFlow = vec2(vCarLocalP.z * (22.0 / (0.8 + spdStretch * 0.35)) - uCarWaterTime * (0.10 + uCarSpeedMs * 0.042), vCarLocalP.y * 20.0 + uCarWaterTime * 0.32);
+             vec2 cellUv = mix(horizFlow, sideFlow, isSide);
+             vec2 ci = floor(cellUv);
+             vec2 cf = fract(cellUv) - 0.5;
+             float rnd = _csHash(ci * 1.37 + 3.1);
+             vec2 jitter = vec2(_csHash(ci + 1.7) - 0.5, _csHash(ci + 5.9) - 0.5) * 0.42;
+             vec2 dd = cf - jitter;
+             dd.y *= mix(1.0, 0.52, clamp(uCarSpeedMs / 28.0, 0.0, 1.0));
+             float bead = smoothstep(0.24, 0.06, length(dd)) * step(0.46, rnd);
+             float streakTrail = smoothstep(0.085, 0.015, abs(dd.x)) * smoothstep(-0.48, 0.14, dd.y) * smoothstep(0.22, -0.02, dd.y) * step(0.62, rnd);
+             float sheetNoise = _csNoise(mix(vCarLocalP.xz, vCarLocalP.zy, isSide) * 7.5 + vec2(0.0, -uCarWaterTime * 0.15));
+             _wetSheet = clamp((0.35 + sheetNoise * 0.65) * uCarRainAmt, 0.0, 1.0);
+             _beadSpec = clamp((bead * 0.92 + streakTrail * 0.55) * uCarRainAmt * (1.0 - _csMask), 0.0, 1.0);
+             // Slight wet-paint darkening inside wet sheen films
+             diffuseColor.rgb *= (1.0 - _wetSheet * 0.075);
            }`
         ).replace(
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
+           if (_wetSheet > 0.01) {
+             roughnessFactor = mix(roughnessFactor, 0.09, _wetSheet * 0.38);
+           }
            if (_csMask > 0.005) {
              roughnessFactor = mix(roughnessFactor, 0.94, _csMask);
            }`
@@ -455,6 +459,11 @@ export class SportsCarModel {
           '#include <lights_physical_fragment>',
           `#include <lights_physical_fragment>
            #ifdef USE_CLEARCOAT
+             if (_beadSpec > 0.01) {
+               material.clearcoatRoughness = mix(material.clearcoatRoughness, 0.032, _beadSpec * 0.85);
+             } else if (_wetSheet > 0.01) {
+               material.clearcoatRoughness = mix(material.clearcoatRoughness, 0.10, _wetSheet * 0.35);
+             }
              if (_csMask > 0.005) {
                material.clearcoat *= (1.0 - _csMask * 0.94);
                material.clearcoatRoughness = mix(material.clearcoatRoughness, 0.96, _csMask);
@@ -462,6 +471,79 @@ export class SportsCarModel {
            #endif`
         );
     };
+  }
+
+  private attachTireShader(mat: THREE.MeshStandardMaterial): void {
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTireWetness = this.tireWetUniform;
+      shader.vertexShader =
+        `varying vec3 vTireLocalP;\n` +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>\nvTireLocalP = position;`
+        );
+      shader.fragmentShader =
+        `uniform float uTireWetness;\nvarying vec3 vTireLocalP;\n` +
+        shader.fragmentShader.replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+           float _tr = length(vTireLocalP.yz);
+           float _tw = vTireLocalP.x;
+           float _ta = atan(vTireLocalP.y, vTireLocalP.z);
+           float _crownMask = smoothstep(0.285, 0.312, _tr);
+           // 4 sharp circumferential water evacuation grooves across tread crown
+           float _g1 = smoothstep(0.011, 0.004, abs(abs(_tw) - 0.030));
+           float _g2 = smoothstep(0.010, 0.0035, abs(abs(_tw) - 0.088));
+           float _groove = clamp(max(_g1, _g2) * _crownMask, 0.0, 1.0);
+           // Subtle angled V-tread shoulder blocks & siping (zero UV seams across ±π!)
+           float _angPhase = fract((_ta / 6.2831853) * 34.0 + abs(_tw) * 5.8);
+           float _latSipe = smoothstep(0.08, 0.02, abs(_angPhase - 0.5)) * smoothstep(0.032, 0.055, abs(_tw)) * _crownMask;
+           // Subtle moulded sidewall concentric rib rings + edge wear transition
+           float _swMask = (1.0 - _crownMask) * smoothstep(0.20, 0.23, _tr);
+           float _swRib = smoothstep(0.004, 0.001, abs(_tr - 0.268)) + smoothstep(0.003, 0.001, abs(_tr - 0.246)) * 0.6;
+           float _channelAO = clamp(_groove * 0.72 + _latSipe * 0.38, 0.0, 0.78);
+           // Vulcanized dark charcoal rubber with subtle edge scuff & darkened wet grooves
+           vec3 _baseRub = diffuseColor.rgb * (1.0 - _channelAO * 0.62) + vec3(0.024) * _swMask * _swRib;
+           diffuseColor.rgb = _baseRub * (1.0 - uTireWetness * 0.14);`
+        ).replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+           float _trR = length(vTireLocalP.yz);
+           float _crownR = smoothstep(0.285, 0.312, _trR);
+           float _gR = max(smoothstep(0.011, 0.004, abs(abs(vTireLocalP.x) - 0.030)), smoothstep(0.010, 0.0035, abs(abs(vTireLocalP.x) - 0.088))) * _crownR;
+           float _wetSheen = clamp(uTireWetness * (0.42 + _gR * 0.55), 0.0, 0.90);
+           roughnessFactor = mix(0.86, 0.36, _wetSheen);`
+        );
+    };
+  }
+
+  private applyHeadlightAnchors(carId: CarId): void {
+    const a = HEADLIGHT_ANCHORS[carId] ?? HEADLIGHT_ANCHORS.corvette;
+    for (let i = 0; i < this.headlights.length; i++) {
+      const side = i === 0 ? -1 : 1;
+      this.headlights[i].position.set(side * a.x, a.y, a.z);
+    }
+    for (let i = 0; i < this.headlightBeams.length; i++) {
+      const side = i === 0 ? -1 : 1;
+      this.headlightBeams[i].position.set(side * a.x, a.y - 0.02, a.coneZ);
+    }
+  }
+
+  public getWheelContactPatches(out: WheelContactPatch[]): number {
+    let n = 0;
+    for (let i = 0; i < this.wheelRigs.length && i < out.length; i++) {
+      const rig = this.wheelRigs[i];
+      rig.steerPivot.getWorldPosition(this.tmpPatchPos);
+      out[n].x = this.tmpPatchPos.x;
+      out[n].y = this.tmpPatchPos.y - rig.baseY; // ground contact patch height!
+      out[n].z = this.tmpPatchPos.z;
+      out[n].side = rig.isLeft ? -1 : 1;
+      out[n].isFront = rig.isFront;
+      out[n].radius = rig.baseY;
+      out[n].slipRatio = this.wheelSlipBuf[i] ?? 0;
+      n++;
+    }
+    return n;
   }
 
   public getSnowAccum(): number {
@@ -1204,25 +1286,7 @@ export class SportsCarModel {
     if (rLCnt > 0) this.blinkerLightLeft.position.set(rearLeftAcc.x / rLCnt - 0.04, rearLeftAcc.y / rLCnt, rearLeftAcc.z / rLCnt + 0.08);
     if (rRCnt > 0) this.blinkerLightRight.position.set(rearRightAcc.x / rRCnt + 0.04, rearRightAcc.y / rRCnt, rearRightAcc.z / rRCnt + 0.08);
 
-    // Clone ONLY the real Corvette hood & front fender meshes into cockpitHoodGroup
-    // so cockpit mode displays the EXACT aligned real hood & fender haunches with ZERO rear/wheel/interior draw!
-    this.cockpitHoodGroup.clear();
-    corvetteGltf.scene.traverse((obj) => {
-      if (!(obj instanceof THREE.Mesh)) return;
-      const n = obj.name.replace(/\./g, '');
-      const pn = (obj.parent?.name || '').replace(/\./g, '');
-      const isHoodOrFender =
-        n.startsWith('Hood') || pn.startsWith('Hood') ||
-        n.startsWith('Front_Fender') || pn.startsWith('Front_Fender');
-      if (isHoodOrFender) {
-        const clone = new THREE.Mesh(obj.geometry, obj.material);
-        clone.matrixAutoUpdate = false;
-        clone.matrix.copy(obj.matrixWorld);
-        clone.castShadow = false;
-        clone.receiveShadow = true;
-        this.cockpitHoodGroup.add(clone);
-      }
-    });
+    // Keep rear & front light materials on real exterior car meshes cleanly separated (cockpit mode removed)
 
     this.corvetteWrap = carWrap;
     this.corvetteMounts = mounts;
@@ -1301,16 +1365,17 @@ export class SportsCarModel {
         const nm = obj.name.toLowerCase();
         if (nm.includes('tire')) {
           if (!tireMatTemplate) {
-            const orig = obj.material as THREE.MeshStandardMaterial;
             tireMatTemplate = new THREE.MeshStandardMaterial({
-              color: 0x1b1e23,
-              map: orig?.map ?? null,
-              normalMap: orig?.normalMap ?? null,
-              normalScale: new THREE.Vector2(1.0, 1.0),
-              roughness: 0.92,
+              color: 0xffffff,
+              map: this.tirePbr.map,
+              normalMap: this.tirePbr.normalMap,
+              roughnessMap: this.tirePbr.roughnessMap,
+              normalScale: new THREE.Vector2(0.85, 0.85),
+              roughness: 1.0,
               metalness: 0.0,
-              envMapIntensity: 0.14,
+              envMapIntensity: 0.22,
             });
+            this.attachTireShader(tireMatTemplate);
           }
           obj.material = tireMatTemplate;
         } else {
@@ -1511,16 +1576,42 @@ export class SportsCarModel {
             this.extraEnvMats.push(p);
             obj.material = p;
           } else if (mn.includes('a3mi_light1')) {
+            const isRear = /Light_B|Trunk|Bumper_B/i.test(n) || /Light_B|Trunk|Bumper_B/i.test(pn);
             const lm = new THREE.MeshStandardMaterial({
               map: orig.map ?? null,
-              emissiveMap: orig.emissiveMap ?? orig.map ?? null,
-              emissive: new THREE.Color(0xfff1dc),
-              emissiveIntensity: 1.45,
+              color: isRear ? 0x420606 : 0xdde6f2,
+              emissiveMap: isRear ? null : (orig.emissiveMap ?? orig.map ?? null),
+              emissive: new THREE.Color(isRear ? 0xd91212 : 0xfff1dc),
+              emissiveIntensity: isRear ? 0.65 : 1.9,
               roughness: 0.14,
-              metalness: 0.25,
+              metalness: 0.18,
               side: THREE.DoubleSide,
             });
+            if (isRear) this.tailEmitterMats.push(lm);
+            else this.headEmitterMats.push(lm);
             obj.material = lm;
+          } else if (/glass[lr]tl_detail_glass_red/i.test(n) || /glass[lr]tl_detail_glass_red/i.test(pn)) {
+            const tm = new THREE.MeshStandardMaterial({
+              color: 0x3b0404,
+              emissive: new THREE.Color(0xd91212),
+              emissiveIntensity: 0.65,
+              roughness: 0.16,
+              metalness: 0.08,
+              side: THREE.DoubleSide,
+            });
+            this.tailEmitterMats.push(tm);
+            obj.material = tm;
+          } else if (/headlight[lr]_head_light/i.test(n) || /headlight[lr]_head_light/i.test(pn)) {
+            const hm = new THREE.MeshStandardMaterial({
+              color: 0xe6eef8,
+              emissive: new THREE.Color(0xfff1dc),
+              emissiveIntensity: 2.1,
+              roughness: 0.10,
+              metalness: 0.20,
+              side: THREE.DoubleSide,
+            });
+            this.headEmitterMats.push(hm);
+            obj.material = hm;
           } else if (orig) {
             orig.envMap = this.dynamicCubeTex;
             orig.envMapIntensity = 0.42;
@@ -1603,6 +1694,28 @@ export class SportsCarModel {
             });
             obj.material = ch;
             this.extraEnvMats.push(ch);
+          } else if (/glass[lr]tl_detail_glass_red/i.test(n) || /glass[lr]tl_detail_glass_red/i.test(pn)) {
+            const tm = new THREE.MeshStandardMaterial({
+              color: 0x3b0404,
+              emissive: new THREE.Color(0xd91212),
+              emissiveIntensity: 0.65,
+              roughness: 0.16,
+              metalness: 0.08,
+              side: THREE.DoubleSide,
+            });
+            this.tailEmitterMats.push(tm);
+            obj.material = tm;
+          } else if (/headlight[lr]_head_light/i.test(n) || /headlight[lr]_head_light/i.test(pn)) {
+            const hm = new THREE.MeshStandardMaterial({
+              color: 0xe6eef8,
+              emissive: new THREE.Color(0xfff1dc),
+              emissiveIntensity: 2.1,
+              roughness: 0.10,
+              metalness: 0.20,
+              side: THREE.DoubleSide,
+            });
+            this.headEmitterMats.push(hm);
+            obj.material = hm;
           } else if (orig) {
             orig.envMap = this.dynamicCubeTex;
             orig.envMapIntensity = 0.40;
@@ -1662,6 +1775,20 @@ export class SportsCarModel {
           }
         });
         rw.add(gltf.scene);
+        // Add flush emissive taillight & headlamp lenses so Rally Hatch lights match other cars
+        const rHeadMat = new THREE.MeshStandardMaterial({ color: 0xeef4ff, emissive: new THREE.Color(0xfff1dc), emissiveIntensity: 2.1, roughness: 0.12 });
+        const rTailMat = new THREE.MeshStandardMaterial({ color: 0x3b0404, emissive: new THREE.Color(0xd91212), emissiveIntensity: 0.65, roughness: 0.16 });
+        this.headEmitterMats.push(rHeadMat);
+        this.tailEmitterMats.push(rTailMat);
+        const rHeadGeo = new THREE.BoxGeometry(0.26, 0.10, 0.05);
+        const rTailGeo = new THREE.BoxGeometry(0.32, 0.09, 0.04);
+        for (const sx of [-0.62, 0.62]) {
+          const hm = new THREE.Mesh(rHeadGeo, rHeadMat);
+          hm.position.set(sx, 0.69, 2.16);
+          const tm = new THREE.Mesh(rTailGeo, rTailMat);
+          tm.position.set(sx * 0.92, 0.85, -2.17);
+          rw.add(hm, tm);
+        }
         this.rallyWrap = rw;
         this.bodyGroup.add(rw);
       } catch (e) {
@@ -1676,6 +1803,7 @@ export class SportsCarModel {
     if (this.rallyWrap) this.rallyWrap.visible = this.activeCarId === 'rally-hatch';
     await this.rebuildWheelRigsForCar(this.activeCarId);
     if (seq !== this.carSwapSeq) return;
+    this.applyHeadlightAnchors(this.activeCarId);
     this.applyTuning(this.currentTuning);
   }
 
@@ -1767,12 +1895,8 @@ export class SportsCarModel {
     for (const m of this.audiPaintMats) m.clearcoatNormalScale.set(extraScale, extraScale);
     for (const m of this.camaroPaintMats) m.clearcoatNormalScale.set(extraScale, extraScale);
     if (this.rallyPaintMat) this.rallyPaintMat.clearcoatNormalScale.set(extraScale, extraScale);
-    if (this.bodyPrecipIM) {
-      this.bodyPrecipIM.visible = mode === 'rain' || mode === 'snow';
-      const pMat = this.bodyPrecipIM.material as THREE.MeshBasicMaterial;
-      pMat.color.setHex(mode === 'snow' ? 0xeef4ff : 0xc9ddf4);
-      pMat.opacity = mode === 'snow' ? 0.44 : 0.28;
-    }
+    this.carRainUniform.value = mode === 'rain' ? 1.0 : mode === 'foggy' ? 0.35 : 0.0;
+    this.tireWetUniform.value = mode === 'rain' ? 0.78 : mode === 'foggy' ? 0.44 : mode === 'snow' ? 0.56 : 0.08;
   }
 
   public setDynamicEnvMap(cubeTex: THREE.CubeTexture): void {
@@ -1799,16 +1923,10 @@ export class SportsCarModel {
     }
   }
 
-  public setCockpitMode(inCockpit: boolean): void {
-    // Independent cockpit optimization: hide the full 979k-tri Corvette GLB in cockpit view,
-    // showing ONLY the exact real Corvette hood/front fenders + headlightRig!
-    this.root.visible = !inCockpit;
+  public setCockpitMode(_inCockpit: boolean): void {
+    // Exterior-only cameras (cockpit mode removed)
+    this.root.visible = true;
     this.headlightRig.visible = true;
-    this.cockpitHoodGroup.visible = inCockpit;
-    if (this.origSteeringWheel) this.origSteeringWheel.visible = !inCockpit;
-    if (this.origInteriorShell) this.origInteriorShell.visible = !inCockpit;
-    for (const wp of this.exteriorWiperParts) wp.visible = !inCockpit;
-    for (const sg of this.sideGlassMeshes) sg.visible = !inCockpit;
   }
 
   public setLights(lightsOn: boolean, highBeams: boolean): void {
@@ -1862,6 +1980,10 @@ export class SportsCarModel {
       this.snowAccum = Math.max(0.0, this.snowAccum - dt * meltRate);
     }
     this.carSnowUniform.value = this.snowAccum;
+    this.carSpeedUniform.value = state.speedMs;
+    this.carLatGUniform.value = state.latG;
+    this.tireWetUniform.value = state.surfaceWetness;
+    this.carWaterTimeUniform.value += dt * (0.85 + Math.min(2.8, state.speedMs * 0.09));
 
     // Clearcoat rain beads stream visibly backward across hood/roof scaled by car velocity + melting snow sheen!
     if (this.currentWeather === 'rain' || this.snowAccum > 0.02) {
@@ -1873,29 +1995,6 @@ export class SportsCarModel {
           : 0.035 * Math.min(1, this.snowAccum * 2.0);
         this.bodyPaintMat.clearcoatNormalScale.set(sBoost, sBoost * 1.15);
       }
-    }
-
-    // Update lightweight pooled vehicle-hugging rain streaks / snow flecks (zero per-frame allocs!)
-    if (this.bodyPrecipIM && this.bodyPrecipIM.visible) {
-      const isSnow = this.currentWeather === 'snow';
-      const spdFactor = 0.25 + state.speedMs * (isSnow ? 0.06 : 0.14);
-      for (let i = 0; i < this.precipCount; i++) {
-        this.precipPhase[i] = (this.precipPhase[i] + dt * this.precipSeed[i * 4 + 3] * spdFactor) % 1.0;
-        const ph = this.precipPhase[i];
-        const x = this.precipSeed[i * 4 + 0];
-        const z = -2.0 + ph * 4.15;
-        // Follow sleek Corvette hood -> windshield -> roof -> fastback rear deck profile!
-        const roofBump = Math.exp(-((z - 0.18) * (z - 0.18)) / 0.85) * 0.44;
-        const y = 0.78 + roofBump + (isSnow ? 0.04 + Math.sin(ph * 9 + i) * 0.03 : 0.018);
-        this.tmpPrecipDummy.position.set(x, y, z);
-        this.tmpPrecipDummy.rotation.set(isSnow ? ph * 4 : -0.10, isSnow ? ph * 5 : 0, 0);
-        const lenScale = isSnow ? 0.16 : (0.55 + Math.min(1.55, state.speedMs * 0.05));
-        const widScale = isSnow ? 1.55 : 0.75;
-        this.tmpPrecipDummy.scale.set(widScale, 1, lenScale);
-        this.tmpPrecipDummy.updateMatrix();
-        this.bodyPrecipIM.setMatrixAt(i, this.tmpPrecipDummy.matrix);
-      }
-      this.bodyPrecipIM.instanceMatrix.needsUpdate = true;
     }
 
     // Ultra-subtle damped V8 idle hum only when stationary (eliminates high-frequency aliasing jitter!)
@@ -1919,8 +2018,9 @@ export class SportsCarModel {
       }
       if (!ws) continue;
       const bodyCornerDrop = (state.heaveOffset ?? 0) - rig.baseZ * Math.sin(state.pitch) + rig.baseX * Math.sin(state.roll);
-      const safeMaxComp = Math.min(0.046, bodyCornerDrop + rig.maxComp);
-      const safeComp = Math.max(-0.068, Math.min(safeMaxComp, ws.compression));
+      const safeMaxComp = Math.min(rig.maxComp, bodyCornerDrop + rig.maxComp);
+      const safeComp = Math.max(-0.075, Math.min(safeMaxComp, ws.compression));
+      this.wheelSlipBuf[i] = ws.slipRatio;
       rig.steerPivot.position.y = rig.baseY + safeComp;
       rig.steerPivot.rotation.y = Math.max(-0.32, Math.min(0.32, ws.steerAngle));
       // Subtle dynamic negative camber under cornering load + slight squat camber under heavy acceleration
@@ -1995,7 +2095,10 @@ export class SportsCarModel {
   public dispose(): void {
     const disposedGeos = new Set<THREE.BufferGeometry>();
     const disposedMats = new Set<THREE.Material>();
-    const disposedTex = new Set<THREE.Texture>([this.beadNormalTex, this.microFlakeTex, this.emblemTex, this.rotorTex]);
+    const disposedTex = new Set<THREE.Texture>([
+      this.beadNormalTex, this.microFlakeTex, this.emblemTex, this.rotorTex,
+      this.tirePbr.map, this.tirePbr.normalMap, this.tirePbr.roughnessMap,
+    ]);
 
     const sweep = (grp: THREE.Object3D) => {
       grp.traverse((obj) => {
