@@ -21,6 +21,8 @@ import {
   type PaintFinish,
   type RimStyleId,
   type StoredSettings,
+  type TouchLayout,
+  type TouchSteeringStyle,
   type WeatherMode,
 } from '../types';
 import {
@@ -310,13 +312,15 @@ export class MenuSystem {
 
   private renderMainMenu(): void {
     const isRally = this.selectedMode === 'rally';
-    const rallyBest = this.settings.bestRallyMeters > 0 ? `${Math.floor(this.settings.bestRallyMeters).toLocaleString()} m` : 'No run recorded';
-    const sprintBest = this.settings.bestSprintMs ? formatTimeMs(this.settings.bestSprintMs) : 'No run recorded';
-    const weatherLabels: Record<WeatherMode, string> = {
-      rain: 'Rain · Wet Forest',
-      foggy: 'Fog · Low Visibility',
-      snow: 'Snow · Winter Stage',
-      clear: 'Clear · Night Sky',
+    const rallyBest = this.settings.bestRallyMeters > 0 ? `${Math.floor(this.settings.bestRallyMeters).toLocaleString()} m` : 'No run';
+    const sprintBest = this.settings.bestSprintMs ? formatTimeMs(this.settings.bestSprintMs) : 'No run';
+    const activeCar = CAR_CATALOG.find((c) => c.id === this.settings.selectedCar) ?? CAR_CATALOG[0];
+    const carShortName = activeCar.name.replace('2025 ', '').replace(' (CC0 Bonus)', '').replace('1970 ', '');
+    const weatherShort: Record<WeatherMode, string> = {
+      rain: 'Rain',
+      foggy: 'Fog',
+      snow: 'Snow',
+      clear: 'Clear',
     };
 
     this.menuLayer.innerHTML = `
@@ -326,28 +330,38 @@ export class MenuSystem {
           <span class="menu-mark-name">Rain Rally Night Ride</span>
         </div>
         <div class="menu-top-right">
-          <button class="menu-util-btn" data-act="weather" aria-label="Cycle stage weather">${weatherLabels[this.settings.weather]}</button>
-          <button class="menu-util-btn" data-act="name" aria-label="Switch or register driver">
+          <button class="menu-util-btn" data-act="name" aria-label="Switch driver">
             <span class="board-swatch" style="background:${this.escapeHtml(this.settings.tuning.carColor)}"></span>
             <span>${this.escapeHtml(this.settings.playerName)}</span>
           </button>
-          <button class="menu-util-btn" data-act="fs" aria-label="Toggle fullscreen">Fullscreen</button>
+          <button class="menu-util-btn menu-fs-btn" data-act="fs" aria-label="Toggle fullscreen">Fullscreen</button>
         </div>
       </header>
 
       <main class="menu-editorial">
-        <p class="menu-kicker">Night Stage · Time Attack</p>
+        <p class="menu-kicker">Night Stage</p>
         <h1 class="menu-title">Rain Rally<br />Night Ride</h1>
         <div class="menu-rule"></div>
+
+        <div class="menu-spec-strip">
+          <button class="menu-spec-item" data-act="garage" aria-label="Change car">
+            <span class="menu-spec-label">Car</span>
+            <span class="menu-spec-val">${this.escapeHtml(carShortName)} · ${this.settings.drivetrain.toUpperCase()}</span>
+          </button>
+          <button class="menu-spec-item" data-act="weather" aria-label="Cycle weather">
+            <span class="menu-spec-label">Weather</span>
+            <span class="menu-spec-val">${weatherShort[this.settings.weather]}</span>
+          </button>
+        </div>
 
         <div class="menu-mode-switch" role="tablist" aria-label="Game mode">
           <button class="mode-tab ${isRally ? 'active' : ''}" role="tab" aria-selected="${isRally}" data-mode="rally">
             <span class="mode-tab-name">Endless Rally</span>
-            <span class="mode-tab-meta">Best: ${rallyBest}</span>
+            <span class="mode-tab-meta">Best · ${rallyBest}</span>
           </button>
           <button class="mode-tab ${!isRally ? 'active' : ''}" role="tab" aria-selected="${!isRally}" data-mode="sprint">
             <span class="mode-tab-name">Sprint · 2500 m</span>
-            <span class="mode-tab-meta">Best: ${sprintBest}</span>
+            <span class="mode-tab-meta">Best · ${sprintBest}</span>
           </button>
         </div>
 
@@ -357,20 +371,20 @@ export class MenuSystem {
 
         <nav class="menu-links" aria-label="Secondary menu">
           <button class="text-btn" data-act="garage">Garage</button>
-          <button class="text-btn" data-act="board">Leaderboard</button>
           <button class="text-btn" data-act="tune">Tune</button>
+          <button class="text-btn" data-act="board">Leaderboard</button>
           <button class="text-btn" data-act="settings">Settings</button>
         </nav>
       </main>
 
       <footer class="menu-bottom">
         <div class="menu-bottom-left">
-          <span class="perf-hint">WASD / Arrows drive · Space handbrake · C camera · G weather</span>
+          <span class="perf-hint">WASD drive · Space brake · C camera · G weather</span>
         </div>
         <div class="menu-bottom-right">
           <button class="menu-util-btn" data-act="stereo">Audio</button>
-          <button class="menu-util-btn" data-act="record">Replay / MP4</button>
-          <span class="menu-credit" data-el="dev-credit">Dev: <strong>Phoenix</strong></span>
+          <button class="menu-util-btn" data-act="record">Replay</button>
+          <span class="menu-credit" data-el="dev-credit">By <strong>Phoenix</strong></span>
         </div>
       </footer>
     `;
@@ -431,10 +445,10 @@ export class MenuSystem {
           </div>
           <div class="btn-row" style="margin-top:10px">
             <button class="secondary-btn" data-act="settings">Settings</button>
-            <button class="secondary-btn" data-act="stereo">USB Stereo (O)</button>
+            <button class="secondary-btn" data-act="stereo">Audio (O)</button>
           </div>
           <div class="btn-row" style="margin-top:10px">
-            <button class="secondary-btn" data-act="record">Replay / MP4 (V)</button>
+            <button class="secondary-btn" data-act="record">Replay (V)</button>
             <button class="secondary-btn" data-act="menu">Menu</button>
           </div>
         </div>
@@ -480,12 +494,12 @@ export class MenuSystem {
         .sort((a, b) => (this.boardTab === 'rally' ? b.value - a.value : a.value - b.value));
 
       const modeSubtitle = !apiConfigured
-        ? 'Local personal bests · Global API not configured'
+        ? 'Local rankings'
         : this.globalBoardLoading
-        ? 'Loading global rankings...'
+        ? 'Loading rankings…'
         : this.globalBoardError
         ? this.globalBoardError
-        : 'Global rankings · Public scores only';
+        : 'Global rankings';
 
       const rows =
         this.boardTab === 'players'
@@ -557,7 +571,7 @@ export class MenuSystem {
           <div class="board-list">${rows}</div>
 
           <div class="board-footer">
-            <span class="board-status">${this.escapeHtml(this.boardStatus || (apiConfigured ? 'Scores verified on submit via short-lived run token.' : 'Configure VITE_LEADERBOARD_API_URL to enable cross-device global rankings.'))}</span>
+            <span class="board-status">${this.escapeHtml(this.boardStatus || (apiConfigured ? 'Verified public scores.' : 'Saved on this device.'))}</span>
           </div>
         </div>
       `;
@@ -623,13 +637,13 @@ export class MenuSystem {
       backdrop.innerHTML = `
         <div class="stereo-deck">
           <div class="modal-header">
-            <div class="modal-title">USB Stereo · Local Audio</div>
+            <div class="modal-title">Audio Player</div>
             <button class="text-btn" data-act="close">Close (O)</button>
           </div>
           <div class="stereo-screen">
             <div class="stereo-track">${this.escapeHtml(st.trackName)}</div>
             <div class="stereo-meta">
-              <span>${st.playing ? 'PLAYING' : st.hasTracks ? 'PAUSED' : 'NO USB FILES'}</span>
+              <span>${st.playing ? 'PLAYING' : st.hasTracks ? 'PAUSED' : 'NO FILES'}</span>
               <span>${st.hasTracks ? `${st.trackIndex + 1} / ${st.trackCount}` : '0 / 0'}</span>
             </div>
           </div>
@@ -1032,29 +1046,60 @@ export class MenuSystem {
       `;
     } else if (this.settingsTab === 'controls') {
       const modes: InputMode[] = ['auto', 'keyboard', 'controller'];
+      const steerStyles: Array<{ id: TouchSteeringStyle; label: string }> = [
+        { id: 'buttons', label: 'Buttons' },
+        { id: 'wheel', label: 'Wheel' },
+        { id: 'joystick', label: 'Joystick' },
+      ];
+      const tc = s.touch;
       body = `
-        <div class="setting-row" style="margin-bottom:10px">
-          <span class="setting-label">Input method</span>
+        <div class="setting-row">
+          <span class="setting-label">Input</span>
           <div class="seg-group">
             ${modes.map((m) => `<button class="seg-btn ${s.inputMode === m ? 'active' : ''}" data-inmode="${m}">${m}</button>`).join('')}
           </div>
         </div>
-        <div class="kb-grid">
-          <span>Accelerate / Brake / Reverse</span><code>W S · ↑ ↓</code>
+        <div class="setting-row">
+          <span class="setting-label">Touch controls</span>
+          <div class="seg-group">
+            <button class="seg-btn ${!s.graphics.showTouchControls ? 'active' : ''}" data-tvis="0">Off</button>
+            <button class="seg-btn ${s.graphics.showTouchControls ? 'active' : ''}" data-tvis="1">On</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">Steering</span>
+          <div class="seg-group">
+            ${steerStyles.map((st) => `<button class="seg-btn ${tc.steerStyle === st.id ? 'active' : ''}" data-tsteer="${st.id}">${st.label}</button>`).join('')}
+          </div>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">Layout</span>
+          <div class="seg-group">
+            <button class="seg-btn ${tc.layout === 'right-gas' ? 'active' : ''}" data-tlayout="right-gas">Right gas</button>
+            <button class="seg-btn ${tc.layout === 'left-gas' ? 'active' : ''}" data-tlayout="left-gas">Left gas</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">Touch size</span>
+          <input type="range" min="80" max="125" step="5" value="${Math.round(tc.scale * 100)}" data-tr="scale" />
+          <span class="setting-val">${Math.round(tc.scale * 100)}%</span>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">Touch opacity</span>
+          <input type="range" min="45" max="100" step="5" value="${Math.round(tc.opacity * 100)}" data-tr="opacity" />
+          <span class="setting-val">${Math.round(tc.opacity * 100)}%</span>
+        </div>
+        <div class="kb-grid" style="margin-top:12px">
+          <span>Drive / Reverse</span><code>W S · ↑ ↓</code>
           <span>Steer</span><code>A D · ← →</code>
           <span>Handbrake</span><code>Space</code>
-          <span>Switch camera (Chase / Hood / Road / Orbit)</span><code>C</code>
-          <span>Cycle weather (Rain / Foggy / Snow / Clear)</span><code>G</code>
-          <span>Wipers</span><code>E</code>
-          <span>Headlights / High / Off</span><code>L</code>
-          <span>Camera cycle (incl. Cinematic)</span><code>C · 1 Chase</code>
-          <span>Left / Right blinker / Hazard</span><code>Z · X · T</code>
-          <span>Post-processing FX toggle</span><code>B</code>
-          <span>Look around / Orbit zoom</span><code>Drag · Wheel</code>
-          <span>USB Stereo / Play / Track</span><code>O · K · [ ]</code>
-          <span>Replay / MP4 Export</span><code>V</code>
-          <span>Mute · HUD · Fullscreen</span><code>M · H · F</code>
-          <span>Pause · Restart</span><code>Esc/P · R</code>
+          <span>Camera (incl. Cinematic)</span><code>C · 1 Chase</code>
+          <span>Weather</span><code>G</code>
+          <span>Lights / Signals</span><code>L · Z X T</code>
+          <span>Post-FX · HUD</span><code>B · H</code>
+          <span>Replay / Export</span><code>V</code>
+          <span>Audio · Mute · Pause</span><code>O · M · Esc</code>
+          <span>Restart · Fullscreen</span><code>R · F</code>
         </div>
       `;
     }
@@ -1197,6 +1242,41 @@ export class MenuSystem {
         this.renderModal();
       })
     );
+    root.querySelectorAll('[data-tvis]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.settings.graphics.showTouchControls = (b as HTMLElement).dataset.tvis === '1';
+        this.cb.onSettingsChanged(this.settings);
+        this.renderModal();
+      })
+    );
+    root.querySelectorAll('[data-tsteer]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.settings.touch.steerStyle = (b as HTMLElement).dataset.tsteer as TouchSteeringStyle;
+        this.cb.onSettingsChanged(this.settings);
+        this.renderModal();
+      })
+    );
+    root.querySelectorAll('[data-tlayout]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.settings.touch.layout = (b as HTMLElement).dataset.tlayout as TouchLayout;
+        this.cb.onSettingsChanged(this.settings);
+        this.renderModal();
+      })
+    );
+    root.querySelector('[data-tr="scale"]')?.addEventListener('input', (e) => {
+      const val = Number((e.target as HTMLInputElement).value);
+      this.settings.touch.scale = val / 100;
+      const lbl = (e.target as HTMLElement).nextElementSibling;
+      if (lbl) lbl.textContent = `${val}%`;
+      this.cb.onSettingsChanged(this.settings);
+    });
+    root.querySelector('[data-tr="opacity"]')?.addEventListener('input', (e) => {
+      const val = Number((e.target as HTMLInputElement).value);
+      this.settings.touch.opacity = val / 100;
+      const lbl = (e.target as HTMLElement).nextElementSibling;
+      if (lbl) lbl.textContent = `${val}%`;
+      this.cb.onSettingsChanged(this.settings);
+    });
     root.querySelectorAll('[data-toggle]').forEach((b) =>
       b.addEventListener('click', () => {
         const key = (b as HTMLElement).dataset.toggle as 'showHud' | 'showTouchControls' | 'bloomEnabled' | 'lensDistortionEnabled';

@@ -1,5 +1,6 @@
 import {
   DEFAULT_SETTINGS,
+  DEFAULT_TOUCH_CONFIG,
   DEFAULT_TUNING,
   type GameMode,
   type LeaderboardEntry,
@@ -58,6 +59,7 @@ export function loadSettings(): StoredSettings {
       drivetrain: parsed.drivetrain ?? DEFAULT_SETTINGS.drivetrain,
       weather: parsed.weather ?? DEFAULT_SETTINGS.weather,
       tuning: { ...DEFAULT_TUNING, ...(parsed.tuning ?? {}) },
+      touch: { ...DEFAULT_TOUCH_CONFIG, ...(parsed.touch ?? {}) },
       graphics: { ...DEFAULT_SETTINGS.graphics, ...(parsed.graphics ?? {}) },
       audio: { ...DEFAULT_SETTINGS.audio, ...(parsed.audio ?? {}) },
       bestRallyMeters: typeof parsed.bestRallyMeters === 'number' ? parsed.bestRallyMeters : 0,

@@ -11,6 +11,15 @@ export type InputMode = 'auto' | 'keyboard' | 'controller';
 export type BlinkerMode = 'off' | 'left' | 'right' | 'hazard';
 export type WeatherMode = 'rain' | 'foggy' | 'snow' | 'clear';
 export type PaintFinish = 'metallic' | 'gloss' | 'matte' | 'satin' | 'pearl' | 'chrome';
+export type TouchSteeringStyle = 'buttons' | 'wheel' | 'joystick';
+export type TouchLayout = 'right-gas' | 'left-gas';
+
+export interface TouchControlsConfig {
+  steerStyle: TouchSteeringStyle;
+  layout: TouchLayout;
+  scale: number;   // 0.8 .. 1.25
+  opacity: number; // 0.45 .. 1.0
+}
 
 export type CarId = 'corvette' | 'audi-a3-rally' | 'camaro-z28' | 'rally-hatch';
 export type RimStyleId = 'forged-split5' | 'grab3d-double5' | 'rally-aero' | 'mesh-classic' | 'muscle-6spoke';
@@ -175,6 +184,7 @@ export interface StoredSettings {
   drivetrain: DrivetrainMode;
   weather: WeatherMode;
   tuning: TuningConfig;
+  touch: TouchControlsConfig;
   graphics: GraphicsSettings;
   audio: AudioSettings;
   bestRallyMeters: number;
@@ -283,6 +293,13 @@ export const DEFAULT_TUNING: TuningConfig = {
   caliperColor: '#9c171b',
 };
 
+export const DEFAULT_TOUCH_CONFIG: TouchControlsConfig = {
+  steerStyle: 'buttons',
+  layout: 'right-gas',
+  scale: 1.0,
+  opacity: 0.90,
+};
+
 export const DEFAULT_SETTINGS: StoredSettings = {
   playerName: 'Driver',
   countryCode: 'XX',
@@ -291,6 +308,7 @@ export const DEFAULT_SETTINGS: StoredSettings = {
   drivetrain: 'rwd',
   weather: 'rain',
   tuning: { ...DEFAULT_TUNING },
+  touch: { ...DEFAULT_TOUCH_CONFIG },
   graphics: {
     preset: 'medium',
     renderScale: 0.85,

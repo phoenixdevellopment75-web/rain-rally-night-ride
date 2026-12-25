@@ -284,6 +284,7 @@ export class GameEngine {
     this.input.setInputMode(this.settings.inputMode);
     this.hud.setVisible(false);
     this.hud.setShowTouch(this.settings.graphics.showTouchControls);
+    this.hud.setTouchConfig(this.settings.touch);
     this.hud.setMuted(this.settings.audio.muted);
 
     window.addEventListener('resize', this.onResize);
@@ -375,14 +376,17 @@ export class GameEngine {
     this.copyPhysState(this.lastPhysState, this.renderPhysState);
     this.accumulator = 0;
 
-    // Start in crisp Chase view (live cameras: Chase / Hood / Road / Orbit)
-    this.cameraCtrl.mode = 'chase';
+    // Start in crisp Chase view (live cameras: Chase / Hood / Road / Orbit / Cinematic)
+    this.cameraCtrl.setMode('chase');
+    this.cameraCtrl.resetChaseSnap();
     this.phase = 'playing';
     this.menus.openModal('none');
     this.menus.setShowMainMenu(false);
     this.hud.setVisible(this.settings.graphics.showHud);
     this.hud.setShowKeybinds(this.settings.graphics.showKeybinds);
     this.hud.setShowTouch(this.settings.graphics.showTouchControls);
+    this.hud.setTouchConfig(this.settings.touch);
+    this.hud.setPlaying(true);
     this.input.setGameplayKeysEnabled(true);
     this.syncVisibilityForCamera();
 
@@ -396,6 +400,8 @@ export class GameEngine {
   public pause(): void {
     if (this.phase !== 'playing') return;
     this.phase = 'paused';
+    this.hud.setPlaying(false);
+    this.input.resetTouchControls();
     this.input.setGameplayKeysEnabled(false);
     this.menus.openModal('pause');
     if (this.mode === 'rally' && this.lastPhysState.distanceM > 20) {
@@ -406,6 +412,7 @@ export class GameEngine {
   public resume(): void {
     if (this.phase !== 'paused') return;
     this.phase = 'playing';
+    this.hud.setPlaying(true);
     this.menus.openModal('none');
     this.input.setGameplayKeysEnabled(true);
     this.syncVisibilityForCamera();
@@ -421,7 +428,9 @@ export class GameEngine {
     this.physics.drivetrain = this.settings.drivetrain;
     this.physics.setVehicleSpec(this.settings.selectedCar);
     this.input.setInputMode(this.settings.inputMode);
+    this.hud.setPlaying(false);
     this.hud.setVisible(false);
+    this.input.resetTouchControls();
     this.input.setGameplayKeysEnabled(false);
     this.physics.reset();
     this.syncVisibilityForCamera();
@@ -576,6 +585,7 @@ export class GameEngine {
     this.cameraCtrl.setCarId(s.selectedCar);
     this.hud.setMuted(s.audio.muted);
     this.hud.setShowTouch(s.graphics.showTouchControls);
+    this.hud.setTouchConfig(s.touch);
     if (this.phase === 'playing') {
       this.hud.setVisible(s.graphics.showHud);
     }

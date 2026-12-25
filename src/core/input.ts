@@ -66,6 +66,13 @@ export class InputManager {
     Object.assign(this.touchState, partial);
   }
 
+  public resetTouchControls(): void {
+    this.touchState.throttle = 0;
+    this.touchState.brake = 0;
+    this.touchState.steer = 0;
+    this.touchState.handbrake = 0;
+  }
+
   private onKeyDown = (e: KeyboardEvent): void => {
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
@@ -165,6 +172,7 @@ export class InputManager {
 
   private onBlur = (): void => {
     this.keys.clear();
+    this.resetTouchControls();
     this.dragActive = false;
   };
 

@@ -1,5 +1,5 @@
 import { formatTimeMs } from '../storage';
-import type { Pacenote, TelemetrySnapshot } from '../types';
+import { DEFAULT_TOUCH_CONFIG, type Pacenote, type TelemetrySnapshot, type TouchControlsConfig } from '../types';
 
 export interface HudActions {
   onCycleCamera: () => void;
@@ -71,6 +71,12 @@ export class HudOverlay {
   private rightBlinkBtn: HTMLButtonElement;
   private hazardBtn: HTMLButtonElement;
   private touchEl: HTMLDivElement;
+  private rotatePromptEl: HTMLDivElement;
+  private touchConfig: TouchControlsConfig = { ...DEFAULT_TOUCH_CONFIG };
+  private touchVisible = false;
+  private isPlaying = false;
+  private rotateDismissed = false;
+  private releaseAllTouch = (): void => {};
   private readonly circumference = 2 * Math.PI * 23;
 
   constructor(actions: HudActions) {
@@ -99,21 +105,21 @@ export class HudOverlay {
       </div>
 
       <div class="hud-top-right">
-        <span class="pill-btn hud-cam-pill" data-el="fps-pill" title="Live FPS & Frame Time" style="pointer-events:none;opacity:0.78">60 FPS</span>
-        <button class="pill-btn hud-cam-pill" data-el="res-btn" title="Graphics Preset (1080p / 720p / Low)">720p</button>
-        <button class="pill-btn hud-cam-pill" data-el="fx-btn" title="Toggle Post-Processing (B)">FX</button>
-        <button class="pill-btn hud-cam-pill" data-el="drv-btn" title="Toggle Drivetrain (RWD / AWD)">RWD</button>
-        <button class="pill-btn hud-cam-pill" data-el="cam-btn" title="Switch Camera (C: Chase / Hood / Road / Orbit)">Chase</button>
-        <button class="icon-btn" data-el="rec-btn" title="Record Run (V)">
+        <span class="pill-btn hud-cam-pill hud-fps-pill" data-el="fps-pill" title="Frame rate">60 FPS</span>
+        <button class="pill-btn hud-cam-pill" data-el="res-btn" title="Graphics preset">720p</button>
+        <button class="pill-btn hud-cam-pill" data-el="fx-btn" title="Post-processing (B)">FX</button>
+        <button class="pill-btn hud-cam-pill" data-el="drv-btn" title="Drivetrain">RWD</button>
+        <button class="pill-btn hud-cam-pill" data-el="cam-btn" title="Camera (C)">Chase</button>
+        <button class="icon-btn" data-el="rec-btn" title="Replay / MP4 (V)" aria-label="Replay and export">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg>
         </button>
-        <button class="icon-btn" data-el="mute-btn" title="Mute (M)">
+        <button class="icon-btn" data-el="mute-btn" title="Mute (M)" aria-label="Toggle mute">
           <svg viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9 9 0 0 1 0 14"/></svg>
         </button>
-        <button class="icon-btn" data-el="fs-btn" title="Fullscreen (F)">
+        <button class="icon-btn" data-el="fs-btn" title="Fullscreen (F)" aria-label="Toggle fullscreen">
           <svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
         </button>
-        <button class="icon-btn" data-el="pause-btn" title="Pause (Esc)">
+        <button class="icon-btn" data-el="pause-btn" title="Pause (Esc)" aria-label="Pause">
           <svg viewBox="0 0 24 24"><line x1="9" y1="6" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="18"/></svg>
         </button>
       </div>
@@ -124,19 +130,19 @@ export class HudOverlay {
             <canvas class="hud-ribbon-canvas" width="396" height="256" data-el="ribbon"></canvas>
           </div>
           <div class="hud-light-controls">
-            <button class="mini-pill" data-el="left-blink" title="Left Blinker (Z)">◄ Z</button>
-            <button class="mini-pill" data-el="lights-btn" title="Headlights / High / Off (L)">LGT</button>
-            <button class="mini-pill" data-el="hazard-btn" title="Hazard (T)">⚠ T</button>
-            <button class="mini-pill" data-el="right-blink" title="Right Blinker (X)">X ►</button>
-            <button class="mini-pill" data-el="wx-btn" title="Cycle Weather (G)">RAIN</button>
-            <button class="mini-pill" data-el="tune-btn" title="Tune Paint & Rims">TUNE</button>
+            <button class="mini-pill" data-el="left-blink" title="Left signal (Z)" aria-label="Left signal">◄</button>
+            <button class="mini-pill" data-el="lights-btn" title="Lights (L)">LOW</button>
+            <button class="mini-pill" data-el="hazard-btn" title="Hazards (T)" aria-label="Hazards">⚠</button>
+            <button class="mini-pill" data-el="right-blink" title="Right signal (X)" aria-label="Right signal">►</button>
+            <button class="mini-pill" data-el="wx-btn" title="Weather (G)">RAIN</button>
+            <button class="mini-pill" data-el="tune-btn" title="Paint and rims">TUNE</button>
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:12px;margin-bottom:4px">
+        <div class="hud-cluster">
           <div class="rpm-ring" style="position:relative;width:54px;height:54px;display:flex;align-items:center;justify-content:center">
             <svg viewBox="0 0 54 54" style="width:54px;height:54px;transform:rotate(-90deg)">
-              <circle cx="27" cy="27" r="23" stroke="rgba(255,255,255,0.14)" stroke-width="2.5" fill="none"/>
-              <circle data-el="rpm-arc" cx="27" cy="27" r="23" stroke="#e65a38" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+              <circle cx="27" cy="27" r="23" stroke="rgba(242,240,236,0.14)" stroke-width="2.5" fill="none"/>
+              <circle data-el="rpm-arc" cx="27" cy="27" r="23" stroke="#d87a38" stroke-width="2.5" fill="none" stroke-linecap="round"/>
             </svg>
             <span class="rpm-gear" data-el="gear" style="position:absolute;font-family:var(--font-mono);font-size:18px;font-weight:500">1</span>
           </div>
@@ -150,30 +156,58 @@ export class HudOverlay {
       <div class="hud-bottom-right" data-el="right-info"></div>
 
       <div class="hud-keybinds" data-el="keybinds">
+        <span><kbd>WASD</kbd>Drive</span>
+        <span><kbd>Space</kbd>Brake</span>
+        <span><kbd>C</kbd>Cam</span>
         <span><kbd>G</kbd>Weather</span>
         <span><kbd>L</kbd>Lights</span>
-        <span><kbd>Z/X</kbd>Blink</span>
-        <span><kbd>E</kbd>Wipers</span>
-        <span><kbd>B</kbd>FX</span>
-        <span><kbd>C</kbd>Cam</span>
+        <span><kbd>V</kbd>Replay</span>
         <span><kbd>H</kbd>HUD</span>
       </div>
 
-      <div class="touch-controls" data-el="touch" style="display:none">
-        <div class="touch-group touch-steer">
-          <button class="touch-btn" data-t="left" aria-label="Steer Left">◀</button>
-          <button class="touch-btn" data-t="right" aria-label="Steer Right">▶</button>
+      <div class="touch-controls" data-el="touch" data-steer="buttons" data-layout="right-gas" style="display:none">
+        <div class="touch-steer-zone">
+          <div class="touch-group touch-steer-buttons" data-tz="buttons">
+            <button class="touch-btn touch-steer-btn" data-t="left" aria-label="Steer Left">◀</button>
+            <button class="touch-btn touch-steer-btn" data-t="right" aria-label="Steer Right">▶</button>
+          </div>
+          <div class="touch-wheel" data-tz="wheel" role="slider" aria-label="Steering wheel" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0">
+            <svg class="touch-wheel-svg" viewBox="0 0 120 120" data-el="wheel-svg">
+              <circle cx="60" cy="60" r="50" fill="none" stroke="rgba(242,240,236,0.22)" stroke-width="11"/>
+              <circle cx="60" cy="60" r="50" fill="none" stroke="rgba(242,240,236,0.72)" stroke-width="2"/>
+              <rect x="56" y="4" width="8" height="14" rx="2" fill="#d87a38"/>
+              <path d="M16 62 L46 62 M74 62 L104 62 M60 72 L60 105" stroke="rgba(242,240,236,0.55)" stroke-width="8" stroke-linecap="round"/>
+              <circle cx="60" cy="62" r="14" fill="#13161b" stroke="rgba(242,240,236,0.35)" stroke-width="2"/>
+            </svg>
+          </div>
+          <div class="touch-joystick" data-tz="joystick" role="slider" aria-label="Steering joystick" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0">
+            <div class="touch-joy-axis"></div>
+            <div class="touch-joy-knob" data-el="joy-knob"></div>
+          </div>
         </div>
+
         <div class="touch-quick">
-          <button class="touch-mini" data-ta="cam">CAM</button>
-          <button class="touch-mini" data-ta="wip">WIP</button>
-          <button class="touch-mini" data-ta="lgt">LGT</button>
-          <button class="touch-mini" data-ta="wx">WX</button>
+          <button class="touch-mini" data-ta="cam" aria-label="Cycle camera">CAM</button>
+          <button class="touch-mini" data-ta="lgt" aria-label="Toggle headlights">LGT</button>
+          <button class="touch-mini" data-ta="wx" aria-label="Cycle weather">WX</button>
         </div>
+
         <div class="touch-group touch-pedals">
-          <button class="touch-btn hb" data-t="hb">HB</button>
-          <button class="touch-btn brk" data-t="brake">BRK</button>
-          <button class="touch-btn gas" data-t="gas">GAS</button>
+          <button class="touch-btn hb" data-t="hb" aria-label="Handbrake">HB</button>
+          <button class="touch-btn brk" data-t="brake" aria-label="Brake or reverse"><span>BRAKE</span><small>REV</small></button>
+          <button class="touch-btn gas" data-t="gas" aria-label="Accelerate"><span>GAS</span><small>GO</small></button>
+        </div>
+      </div>
+
+      <div class="rotate-prompt" data-el="rotate-prompt" style="display:none">
+        <div class="rotate-card">
+          <svg viewBox="0 0 24 24" class="rotate-icon" aria-hidden="true">
+            <rect x="7" y="2" width="10" height="20" rx="2"/>
+            <line x1="12" y1="18" x2="12" y2="18.01"/>
+          </svg>
+          <div class="rotate-title">Rotate to landscape</div>
+          <p class="rotate-sub">Landscape gives full road visibility and room for both thumbs.</p>
+          <button class="secondary-btn rotate-dismiss" data-el="rotate-dismiss">Continue in portrait</button>
         </div>
       </div>
     `;
@@ -208,6 +242,7 @@ export class HudOverlay {
     this.rightBlinkBtn = this.el.querySelector('[data-el="right-blink"]')!;
     this.hazardBtn = this.el.querySelector('[data-el="hazard-btn"]')!;
     this.touchEl = this.el.querySelector('[data-el="touch"]')!;
+    this.rotatePromptEl = this.el.querySelector('[data-el="rotate-prompt"]')!;
 
     this.rpmArc.style.strokeDasharray = `${this.circumference}`;
     this.rpmArc.style.strokeDashoffset = `${this.circumference}`;
@@ -227,41 +262,209 @@ export class HudOverlay {
     this.el.querySelector('[data-el="fs-btn"]')?.addEventListener('click', actions.onToggleFullscreen);
     this.el.querySelector('[data-el="pause-btn"]')?.addEventListener('click', actions.onTogglePause);
     this.touchEl.querySelector('[data-ta="cam"]')?.addEventListener('click', actions.onCycleCamera);
-    this.touchEl.querySelector('[data-ta="wip"]')?.addEventListener('click', actions.onToggleWipers);
     this.touchEl.querySelector('[data-ta="lgt"]')?.addEventListener('click', actions.onToggleLights);
     this.touchEl.querySelector('[data-ta="wx"]')?.addEventListener('click', actions.onCycleWeather);
+    this.el.querySelector('[data-el="rotate-dismiss"]')?.addEventListener('click', () => {
+      this.rotateDismissed = true;
+      this.syncRotatePrompt();
+    });
 
-    this.bindTouchButtons(actions.onTouchChange);
+    this.bindTouchControls(actions.onTouchChange);
+    this.setTouchConfig(this.touchConfig);
+    window.addEventListener('resize', () => this.syncRotatePrompt());
+    window.addEventListener('blur', () => this.releaseAllTouch());
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.releaseAllTouch();
+    });
   }
 
-  private bindTouchButtons(onChange: HudActions['onTouchChange']): void {
-    let leftDown = false;
-    let rightDown = false;
-    const bind = (sel: string, down: () => void, up: () => void) => {
-      const btn = this.touchEl.querySelector(sel);
+  private bindTouchControls(onChange: HudActions['onTouchChange']): void {
+    const leftIds = new Set<number>();
+    const rightIds = new Set<number>();
+    const gasIds = new Set<number>();
+    const brakeIds = new Set<number>();
+    const hbIds = new Set<number>();
+
+    let wheelPid: number | null = null;
+    let wheelOriginX = 0;
+    let wheelSteer = 0;
+    let joyPid: number | null = null;
+    let joyOriginX = 0;
+    let joySteer = 0;
+
+    const wheelSvg = this.touchEl.querySelector('[data-el="wheel-svg"]') as SVGElement | null;
+    const wheelEl = this.touchEl.querySelector('[data-tz="wheel"]') as HTMLElement | null;
+    const joyEl = this.touchEl.querySelector('[data-tz="joystick"]') as HTMLElement | null;
+    const joyKnob = this.touchEl.querySelector('[data-el="joy-knob"]') as HTMLElement | null;
+
+    const syncButtons = () => {
+      const btnSteer = (rightIds.size > 0 ? 1 : 0) - (leftIds.size > 0 ? 1 : 0);
+      const steer = wheelPid !== null ? wheelSteer : joyPid !== null ? joySteer : btnSteer;
+      onChange({
+        steer,
+        throttle: gasIds.size > 0 ? 1 : 0,
+        brake: brakeIds.size > 0 ? 1 : 0,
+        handbrake: hbIds.size > 0 ? 1 : 0,
+      });
+      this.touchEl.querySelector('[data-t="left"]')?.classList.toggle('is-pressed', leftIds.size > 0);
+      this.touchEl.querySelector('[data-t="right"]')?.classList.toggle('is-pressed', rightIds.size > 0);
+      this.touchEl.querySelector('[data-t="gas"]')?.classList.toggle('is-pressed', gasIds.size > 0);
+      this.touchEl.querySelector('[data-t="brake"]')?.classList.toggle('is-pressed', brakeIds.size > 0);
+      this.touchEl.querySelector('[data-t="hb"]')?.classList.toggle('is-pressed', hbIds.size > 0);
+    };
+
+    const resetWheelVisual = () => {
+      wheelSteer = 0;
+      if (wheelSvg) wheelSvg.style.transform = 'rotate(0deg)';
+      wheelEl?.setAttribute('aria-valuenow', '0');
+      wheelEl?.classList.remove('is-pressed');
+    };
+    const resetJoyVisual = () => {
+      joySteer = 0;
+      if (joyKnob) joyKnob.style.transform = 'translate(-50%, -50%)';
+      joyEl?.setAttribute('aria-valuenow', '0');
+      joyEl?.classList.remove('is-pressed');
+    };
+
+    this.releaseAllTouch = () => {
+      leftIds.clear();
+      rightIds.clear();
+      gasIds.clear();
+      brakeIds.clear();
+      hbIds.clear();
+      wheelPid = null;
+      joyPid = null;
+      resetWheelVisual();
+      resetJoyVisual();
+      syncButtons();
+    };
+
+    // Strict pointerId tracking per button — multitouch-safe & never gets stuck when sliding off!
+    const bindBtn = (sel: string, ids: Set<number>) => {
+      const btn = this.touchEl.querySelector(sel) as HTMLElement | null;
       if (!btn) return;
       btn.addEventListener('pointerdown', (e) => {
         e.preventDefault();
-        (e.target as HTMLElement).setPointerCapture((e as PointerEvent).pointerId);
-        down();
+        try { btn.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        ids.add(e.pointerId);
+        syncButtons();
       });
-      const release = (e: Event) => {
-        e.preventDefault();
-        up();
+      const release = (e: PointerEvent) => {
+        if (!ids.delete(e.pointerId)) return;
+        syncButtons();
       };
       btn.addEventListener('pointerup', release);
       btn.addEventListener('pointercancel', release);
+      btn.addEventListener('lostpointercapture', release);
+      btn.addEventListener('contextmenu', (e) => e.preventDefault());
     };
-    const updateSteer = () => onChange({ steer: (rightDown ? 1 : 0) - (leftDown ? 1 : 0) });
-    bind('[data-t="left"]', () => { leftDown = true; updateSteer(); }, () => { leftDown = false; updateSteer(); });
-    bind('[data-t="right"]', () => { rightDown = true; updateSteer(); }, () => { rightDown = false; updateSteer(); });
-    bind('[data-t="gas"]', () => onChange({ throttle: 1 }), () => onChange({ throttle: 0 }));
-    bind('[data-t="brake"]', () => onChange({ brake: 1 }), () => onChange({ brake: 0 }));
-    bind('[data-t="hb"]', () => onChange({ handbrake: 1 }), () => onChange({ handbrake: 0 }));
+    bindBtn('[data-t="left"]', leftIds);
+    bindBtn('[data-t="right"]', rightIds);
+    bindBtn('[data-t="gas"]', gasIds);
+    bindBtn('[data-t="brake"]', brakeIds);
+    bindBtn('[data-t="hb"]', hbIds);
+
+    // Virtual steering wheel (horizontal drag maps smoothly ±135° for effortless thumb reach!)
+    if (wheelEl) {
+      const applyWheel = (clientX: number) => {
+        const range = Math.max(46, wheelEl.getBoundingClientRect().width * 0.52);
+        const raw = Math.max(-1, Math.min(1, (clientX - wheelOriginX) / range));
+        wheelSteer = Math.abs(raw) < 0.05 ? 0 : raw;
+        if (wheelSvg) wheelSvg.style.transform = `rotate(${(wheelSteer * 135).toFixed(1)}deg)`;
+        wheelEl.setAttribute('aria-valuenow', String(Math.round(wheelSteer * 100)));
+        syncButtons();
+      };
+      wheelEl.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        if (wheelPid !== null) return;
+        wheelPid = e.pointerId;
+        wheelOriginX = e.clientX;
+        wheelEl.classList.add('is-pressed');
+        try { wheelEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        applyWheel(e.clientX);
+      });
+      wheelEl.addEventListener('pointermove', (e) => {
+        if (e.pointerId !== wheelPid) return;
+        e.preventDefault();
+        applyWheel(e.clientX);
+      });
+      const releaseWheel = (e: PointerEvent) => {
+        if (e.pointerId !== wheelPid) return;
+        wheelPid = null;
+        resetWheelVisual();
+        syncButtons();
+      };
+      wheelEl.addEventListener('pointerup', releaseWheel);
+      wheelEl.addEventListener('pointercancel', releaseWheel);
+      wheelEl.addEventListener('lostpointercapture', releaseWheel);
+      wheelEl.addEventListener('contextmenu', (e) => e.preventDefault());
+    }
+
+    // Virtual steering joystick (smooth floating thumb knob with horizontal axis + deadzone)
+    if (joyEl) {
+      const applyJoy = (clientX: number, clientY: number) => {
+        const rect = joyEl.getBoundingClientRect();
+        const maxR = Math.max(30, rect.width * 0.36);
+        const dx = Math.max(-maxR, Math.min(maxR, clientX - joyOriginX));
+        const dy = Math.max(-maxR * 0.25, Math.min(maxR * 0.25, clientY - (rect.top + rect.height * 0.5)));
+        const raw = dx / maxR;
+        joySteer = Math.abs(raw) < 0.06 ? 0 : raw;
+        if (joyKnob) joyKnob.style.transform = `translate(calc(-50% + ${dx.toFixed(1)}px), calc(-50% + ${dy.toFixed(1)}px))`;
+        joyEl.setAttribute('aria-valuenow', String(Math.round(joySteer * 100)));
+        syncButtons();
+      };
+      joyEl.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        if (joyPid !== null) return;
+        joyPid = e.pointerId;
+        const rect = joyEl.getBoundingClientRect();
+        joyOriginX = rect.left + rect.width * 0.5;
+        joyEl.classList.add('is-pressed');
+        try { joyEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        applyJoy(e.clientX, e.clientY);
+      });
+      joyEl.addEventListener('pointermove', (e) => {
+        if (e.pointerId !== joyPid) return;
+        e.preventDefault();
+        applyJoy(e.clientX, e.clientY);
+      });
+      const releaseJoy = (e: PointerEvent) => {
+        if (e.pointerId !== joyPid) return;
+        joyPid = null;
+        resetJoyVisual();
+        syncButtons();
+      };
+      joyEl.addEventListener('pointerup', releaseJoy);
+      joyEl.addEventListener('pointercancel', releaseJoy);
+      joyEl.addEventListener('lostpointercapture', releaseJoy);
+      joyEl.addEventListener('contextmenu', (e) => e.preventDefault());
+    }
+  }
+
+  public setTouchConfig(cfg: TouchControlsConfig): void {
+    this.touchConfig = { ...cfg };
+    this.releaseAllTouch();
+    this.touchEl.dataset.steer = cfg.steerStyle;
+    this.touchEl.dataset.layout = cfg.layout;
+    this.touchEl.style.setProperty('--touch-scale', String(Math.max(0.8, Math.min(1.25, cfg.scale))));
+    this.touchEl.style.setProperty('--touch-opacity', String(Math.max(0.45, Math.min(1.0, cfg.opacity))));
+  }
+
+  public setPlaying(playing: boolean): void {
+    this.isPlaying = playing;
+    if (!playing) this.releaseAllTouch();
+    else this.rotateDismissed = false;
+    this.syncRotatePrompt();
+  }
+
+  private syncRotatePrompt(): void {
+    const isPortraitPhone = this.touchVisible && this.isPlaying && window.innerHeight > window.innerWidth && window.innerWidth <= 720;
+    this.rotatePromptEl.style.display = isPortraitPhone && !this.rotateDismissed ? 'flex' : 'none';
   }
 
   public setVisible(visible: boolean): void {
     this.el.classList.toggle('hidden', !visible);
+    if (!visible) this.releaseAllTouch();
   }
 
   public setShowKeybinds(show: boolean): void {
@@ -269,7 +472,10 @@ export class HudOverlay {
   }
 
   public setShowTouch(show: boolean): void {
+    this.touchVisible = show;
     this.touchEl.style.display = show ? 'flex' : 'none';
+    if (!show) this.releaseAllTouch();
+    this.syncRotatePrompt();
   }
 
   public setMuted(muted: boolean): void {

@@ -13,10 +13,10 @@ export type CinematicShotKind =
   | 'long-lens-brake';
 
 const CAR_CHASE_BASE_DIST: Record<CarId, number> = {
-  corvette: 3.55,
-  'audi-a3-rally': 3.50,
-  'camaro-z28': 3.72,
-  'rally-hatch': 3.42,
+  corvette: 3.68,
+  'audi-a3-rally': 4.15,
+  'camaro-z28': 3.96,
+  'rally-hatch': 3.65,
 };
 
 export class CameraController {
@@ -400,11 +400,13 @@ export class CameraController {
       return;
     }
 
-    // Closer, smoother, frame-rate-independent Forza/Assetto Corsa chase camera (3.42–3.72 m per car!)
-    const baseDist = CAR_CHASE_BASE_DIST[this.activeCarId] ?? 3.55;
+    // Closer, smoother, frame-rate-independent Forza/Assetto Corsa chase camera (3.42–3.72 m per car on landscape!)
+    // On narrow portrait viewports (aspect < 1.0), gracefully pull back so horizontal FOV doesn't crop into the rear bumper.
+    const portraitScale = this.camera.aspect < 1.0 ? Math.min(2.15, 1.06 / Math.max(0.48, this.camera.aspect)) : 1.0;
+    const baseDist = (CAR_CHASE_BASE_DIST[this.activeCarId] ?? 3.55) * portraitScale;
     const accelPull = Math.max(-0.26, Math.min(0.32, state.longG * 0.28));
     const desiredDist = baseDist + speedT * 0.38 + accelPull;
-    const desiredHeight = 1.48 + speedT * 0.06 - Math.max(-0.07, Math.min(0.08, state.longG * 0.07)) + (state.heaveOffset ?? 0) * 0.25;
+    const desiredHeight = 1.48 * Math.min(1.45, 0.8 + portraitScale * 0.2) + speedT * 0.06 - Math.max(-0.07, Math.min(0.08, state.longG * 0.07)) + (state.heaveOffset ?? 0) * 0.25;
     const desiredSway = -state.steerAngle * 0.34 - state.latG * 0.16;
 
     const orbitAng = state.heading + this.chaseOrbitYaw;
