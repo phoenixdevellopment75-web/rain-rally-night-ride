@@ -1,4 +1,9 @@
 import { CameraController } from '../camera/cameraController';
+import {
+  startGlobalRunSession,
+  submitGlobalRun,
+  type RunSessionToken,
+} from '../leaderboardApi';
 import { loadSettings, recordLeaderboardRun, saveSettings, upsertPlayer } from '../storage';
 import {
   SPRINT_DISTANCE_M,
@@ -60,8 +65,13 @@ export class GameEngine {
 
   // WebM run recording
   private mediaRecorder: MediaRecorder | null = null;
+  private recStream: MediaStream | null = null;
+  private recRevokeTimer: number | null = null;
   private recChunks: Blob[] = [];
   private isRecording = false;
+  private activeRunToken: RunSessionToken | null = null;
+  private onUnlockAudio = (): void => this.audio.unlock();
+  private startingMode = false;
 
   constructor(canvas: HTMLCanvasElement, uiRoot: HTMLElement) {
     this.canvas = canvas;
@@ -233,9 +243,9 @@ export class GameEngine {
     this.hud.setMuted(this.settings.audio.muted);
 
     window.addEventListener('resize', this.onResize);
-    // Unlock Web Audio on first user interaction anywhere
-    window.addEventListener('pointerdown', () => this.audio.unlock(), { once: true });
-    window.addEventListener('keydown', () => this.audio.unlock(), { once: true });
+    // Unlock Web Audio on first user interaction anywhere (named handler so dispose() cleans up cleanly)
+    window.addEventListener('pointerdown', this.onUnlockAudio, { once: true });
+    window.addEventListener('keydown', this.onUnlockAudio, { once: true });
   }
 
   private onResize = (): void => {
@@ -244,9 +254,8 @@ export class GameEngine {
   };
 
   public async init(): Promise<void> {
-    this.menus.setLoadingProgress(0.10);
-    await this.physics.init();
-    this.menus.setLoadingProgress(0.24);
+    this.menus.setLoadingProgress(0.15);
+    // NOTE: Rapier WASM (4.33 MB / 1.67 MB gzip) is deferred until startMode() so the landing menu loads fast!
 
     await this.env.loadAssets();
     this.menus.setLoadingProgress(0.45);
@@ -274,8 +283,8 @@ export class GameEngine {
 
     // Support URL hash shortcuts like #rally or #sprint (just like minus-34.html!)
     const hash = window.location.hash.toLowerCase();
-    if (hash.startsWith('#sprint')) this.startMode('sprint');
-    else if (hash.startsWith('#rally')) this.startMode('rally');
+    if (hash.startsWith('#sprint')) void this.startMode('sprint');
+    else if (hash.startsWith('#rally')) void this.startMode('rally');
 
     this.lastFrameTime = performance.now();
     this.rafId = requestAnimationFrame(this.loop);
@@ -286,15 +295,32 @@ export class GameEngine {
     this.carModel.setCockpitMode(false);
   }
 
-  public startMode(mode: GameMode): void {
+  public async startMode(mode: GameMode): Promise<void> {
+    if (this.startingMode) return;
+    this.startingMode = true;
     this.audio.unlock();
+    try {
+      if (!this.physics.isReady()) {
+        await this.physics.init();
+      }
+    } catch (err) {
+      console.warn('[+4°] Deferred physics WASM unavailable, continuing with analytical solver:', err);
+    } finally {
+      this.startingMode = false;
+    }
+
     this.mode = mode;
     this.elapsedRunMs = 0;
     this.isNewRecord = false;
     this.lastSavedRally = 0;
     this.peakSpeedKmh = 0;
+    this.activeRunToken = null;
 
     this.track = new TrackGenerator(mode);
+    void startGlobalRunSession(mode, this.track.seedStr).then((tok) => {
+      if (tok && this.track.seedStr === tok.seed && this.mode === tok.mode) this.activeRunToken = tok;
+    });
+
     this.env.reset();
     this.physics.reset();
     this.physics.setWeather(this.settings.weather);
@@ -373,6 +399,22 @@ export class GameEngine {
         this.peakSpeedKmh,
         rounded
       );
+      if (this.activeRunToken && this.elapsedRunMs >= 2000) {
+        const tok = this.activeRunToken;
+        this.activeRunToken = null;
+        void submitGlobalRun({
+          token: tok.token,
+          playerName: this.settings.playerName,
+          countryCode: this.settings.countryCode,
+          mode: 'rally',
+          seed: this.track.seedStr,
+          value: rounded,
+          distanceM: rounded,
+          elapsedMs: this.elapsedRunMs,
+          peakSpeedKmh: this.peakSpeedKmh,
+          carColor: this.settings.tuning.carColor,
+        });
+      }
     }
   }
 
@@ -548,6 +590,7 @@ export class GameEngine {
     if (typeof MediaRecorder === 'undefined' || !this.canvas.captureStream) return;
     try {
       const stream = this.canvas.captureStream(30);
+      this.recStream = stream;
       const mr = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
       this.recChunks = [];
       mr.ondataavailable = (e) => {
@@ -555,17 +598,26 @@ export class GameEngine {
       };
       mr.onstop = () => {
         const blob = new Blob(this.recChunks, { type: 'video/webm' });
+        this.recChunks = [];
+        stream.getTracks().forEach((t) => t.stop());
+        if (this.recStream === stream) this.recStream = null;
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
         a.download = `plus4-${this.mode}-${Date.now()}.webm`;
         a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        if (this.recRevokeTimer !== null) window.clearTimeout(this.recRevokeTimer);
+        this.recRevokeTimer = window.setTimeout(() => {
+          URL.revokeObjectURL(url);
+          this.recRevokeTimer = null;
+        }, 4000);
       };
       mr.start();
       this.mediaRecorder = mr;
       this.isRecording = true;
     } catch {
+      this.recStream?.getTracks().forEach((t) => t.stop());
+      this.recStream = null;
       this.isRecording = false;
     }
   }
@@ -630,6 +682,22 @@ export class GameEngine {
           this.peakSpeedKmh,
           SPRINT_DISTANCE_M
         );
+        if (this.activeRunToken) {
+          const tok = this.activeRunToken;
+          this.activeRunToken = null;
+          void submitGlobalRun({
+            token: tok.token,
+            playerName: this.settings.playerName,
+            countryCode: this.settings.countryCode,
+            mode: 'sprint',
+            seed: this.track.seedStr,
+            value: this.elapsedRunMs,
+            distanceM: SPRINT_DISTANCE_M,
+            elapsedMs: this.elapsedRunMs,
+            peakSpeedKmh: this.peakSpeedKmh,
+            carColor: this.settings.tuning.carColor,
+          });
+        }
         this.menus.openFinish('sprint', this.elapsedRunMs, SPRINT_DISTANCE_M, rec);
       }
 
@@ -707,16 +775,16 @@ export class GameEngine {
       paused: this.phase !== 'playing',
     });
 
-    // Strict forward-only chunk culling so GPU only shades what is ahead of the camera
-    this.env.cullChunksForCamera(this.gameRenderer.camera);
-
-    // Live real-time CubeCamera reflection probe (1 face every 2nd frame -> passing streetlights & wet sky on paint!)
+    // Keep ALL surrounding 360° chunks visible for the CubeCamera probe & planar puddle reflection passes
+    // so both car paint and wet puddles reflect real nearby trees, canopy, sky, edges, and lamps!
+    this.env.setChunksVisibleNear(st.x, st.z, 165);
     this.gameRenderer.updateEnvironmentProbe(st.x, st.y, st.z, this.carModel.root);
-
-    // Live localized wet-puddle planar reflection pass (hides hero car so 0.35x pass is blazing fast!)
     this.env.renderRoadReflection(this.gameRenderer.renderer, this.gameRenderer.camera, st.y, this.carModel.root);
 
-    // Main render pass with GTAO/SSGI contact AO+bounce, Bloom, True Velocity Motion Blur, Chromatic Aberration & 35mm Film Grain
+    // Restore strict forward-only chunk culling for the main camera pass
+    this.env.cullChunksForCamera(this.gameRenderer.camera);
+
+    // Main render pass with contact AO+bounce, Bloom, Motion Blur, Chromatic Aberration & Film Grain
     this.gameRenderer.render(
       st.speedKmh,
       st.steerAngle,
@@ -784,6 +852,19 @@ export class GameEngine {
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('pointerdown', this.onUnlockAudio);
+    window.removeEventListener('keydown', this.onUnlockAudio);
+    if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+      try { this.mediaRecorder.stop(); } catch { /* ignore */ }
+    }
+    this.recStream?.getTracks().forEach((t) => t.stop());
+    this.recStream = null;
+    if (this.recRevokeTimer !== null) {
+      window.clearTimeout(this.recRevokeTimer);
+      this.recRevokeTimer = null;
+    }
+    this.menus.dispose();
+    this.carModel.dispose();
     this.input.dispose();
     this.audio.dispose();
     this.physics.dispose();

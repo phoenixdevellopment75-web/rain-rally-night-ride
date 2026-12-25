@@ -109,6 +109,8 @@ export class RainForestEnvironment {
   private spruceTrunkGeo!: THREE.BufferGeometry;
   private spruceFoliageGeo!: THREE.BufferGeometry;
   private spruceCoreGeo!: THREE.BufferGeometry;
+  private borealTrunkGeo!: THREE.BufferGeometry;
+  private borealFoliageGeo!: THREE.BufferGeometry;
   private alderTrunkGeo!: THREE.BufferGeometry;
   private alderFoliageGeo!: THREE.BufferGeometry;
   private shrubGeo!: THREE.BufferGeometry;
@@ -126,13 +128,22 @@ export class RainForestEnvironment {
   private reflectorGeo!: THREE.PlaneGeometry;
   private chevronGeo!: THREE.PlaneGeometry;
 
-  // Optimized Poly Haven CC0 roadside props (gracefully falls back to procedural rockGeo on offline / Low preset!)
+  // Optimized Poly Haven CC0 roadside props (gracefully falls back to procedural geometry on offline / Low preset!)
   private phRockVariants: Array<{ geo: THREE.BufferGeometry; mat: THREE.MeshStandardMaterial; yMin: number }> = [];
   private phStumpGeo: THREE.BufferGeometry | null = null;
   private phStumpMat: THREE.MeshStandardMaterial | null = null;
   private phStumpYMin = -0.19;
+  private phDeadLogGeo: THREE.BufferGeometry | null = null;
+  private phDeadLogMat: THREE.MeshStandardMaterial | null = null;
+  private phDeadLogYMin = -0.03;
+  private phBarrierGeo: THREE.BufferGeometry | null = null;
+  private phBarrierMat: THREE.MeshStandardMaterial | null = null;
+  private phBarrierYMin = 0;
+  private phSaplingParts: Array<{ geo: THREE.BufferGeometry; mat: THREE.MeshStandardMaterial }> = [];
+  private phSaplingYMin = 0;
   private useRichProps = true;
   private reflTick = 0;
+  private reflSeeded = false;
 
   private pooledLights: THREE.PointLight[] = [];
   private activeLamps: LampPostSpec[] = [];
@@ -383,6 +394,57 @@ export class RainForestEnvironment {
     }
     this.spruceFoliageGeo = this.mergeBufferGeometries(boughs);
     this.softenFoliageNormalsUpward(this.spruceFoliageGeo, 0.85);
+
+    // Tall narrow Borealis Scots/Black Pine (distinct bare lower trunk + high irregular crooked crown!)
+    const bLimbs: THREE.BufferGeometry[] = [];
+    const bStem = new THREE.CylinderGeometry(0.055, 0.22, 14.8, 10, 8);
+    bStem.translate(0, 7.4, 0);
+    const bsp = bStem.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < bsp.count; i++) {
+      const x = bsp.getX(i), y = bsp.getY(i), z = bsp.getZ(i);
+      const t = y / 14.8;
+      const ang = Math.atan2(z, x);
+      const rootZ = Math.max(0, 1 - y / 1.4);
+      const flare = 1.0 + rootZ * rootZ * (0.45 + 0.30 * Math.max(0, Math.sin(ang * 4.0)));
+      bsp.setX(i, x * flare + Math.sin(t * 4.2 + 0.4) * 0.26);
+      bsp.setZ(i, z * flare + Math.cos(t * 3.1) * 0.18);
+    }
+    bStem.computeVertexNormals();
+    bLimbs.push(bStem);
+    const bCrownCards: THREE.BufferGeometry[] = [];
+    const bBranches: Array<[number, number, number, number]> = [
+      [5.4, 0.4, 2.2, 0.95], [6.6, 2.1, 2.4, 1.02], [7.8, 4.0, 2.5, 1.08],
+      [9.0, 0.9, 2.3, 0.98], [10.1, 3.1, 2.1, 0.92], [11.2, 5.2, 1.9, 0.85],
+      [12.3, 1.6, 1.6, 0.78], [13.2, 3.8, 1.25, 0.68], [14.1, 0.2, 0.95, 0.56],
+    ];
+    for (let bi = 0; bi < bBranches.length; bi++) {
+      const [by, ba, brLen, scale] = bBranches[bi];
+      const br = new THREE.CylinderGeometry(0.025, 0.068, brLen, 5);
+      br.translate(0, brLen * 0.5, 0);
+      br.rotateZ(-1.12 - (bi % 2) * 0.14);
+      br.rotateY(ba);
+      br.translate(0, by, 0);
+      bLimbs.push(br);
+      // Paired angled cambered pine needle pads out along each woody limb!
+      for (const sideAng of [-0.28, 0.28]) {
+        const pad = new THREE.PlaneGeometry(brLen * 1.15 * scale, brLen * 1.22 * scale, 2, 2);
+        const pp = pad.attributes.position as THREE.BufferAttribute;
+        for (let vi = 0; vi < pp.count; vi++) {
+          const px = pp.getX(vi), py = pp.getY(vi);
+          const rr = (px * px + py * py) / Math.max(0.01, brLen * brLen * 0.65);
+          pp.setZ(vi, -rr * 0.34);
+        }
+        pad.rotateX(-Math.PI * 0.42 + (bi % 2 === 0 ? 0.14 : -0.10));
+        pad.rotateY(ba + sideAng);
+        const reach = brLen * 0.58;
+        pad.translate(Math.cos(ba) * reach, by + 0.38 + (sideAng > 0 ? 0.18 : 0), -Math.sin(ba) * reach);
+        pad.computeVertexNormals();
+        bCrownCards.push(pad);
+      }
+    }
+    this.borealTrunkGeo = this.mergeBufferGeometries(bLimbs);
+    this.borealFoliageGeo = this.mergeBufferGeometries(bCrownCards);
+    this.softenFoliageNormalsUpward(this.borealFoliageGeo, 0.86);
   }
 
   /**
@@ -406,14 +468,21 @@ export class RainForestEnvironment {
     }
     stem.computeVertexNormals();
     limbs.push(stem);
-    for (let b = 0; b < 4; b++) {
-      const ang = (b / 4) * Math.PI * 2 + 0.4;
-      const br = new THREE.CylinderGeometry(0.04, 0.10, 3.8, 5);
-      br.translate(0, 1.9, 0);
-      br.rotateZ(0.46 + (b % 2) * 0.12);
+    for (let b = 0; b < 5; b++) {
+      const ang = (b / 5) * Math.PI * 2 + 0.35;
+      const br = new THREE.CylinderGeometry(0.036, 0.098, 4.1, 5);
+      br.translate(0, 2.05, 0);
+      br.rotateZ(0.42 + (b % 2) * 0.18);
       br.rotateY(ang);
-      br.translate(0, 4.2 + b * 0.42, 0);
+      br.translate(0, 4.0 + b * 0.38, 0);
       limbs.push(br);
+      // Secondary woody sub-branch fork visible inside canopy!
+      const tw = new THREE.CylinderGeometry(0.018, 0.042, 2.0, 4);
+      tw.translate(0, 1.0, 0);
+      tw.rotateZ(0.68);
+      tw.rotateY(ang + (b % 2 === 0 ? 0.65 : -0.65));
+      tw.translate(Math.sin(ang) * 1.15, 5.75 + (b % 3) * 0.32, Math.cos(ang) * 1.15);
+      limbs.push(tw);
     }
     this.alderTrunkGeo = this.mergeBufferGeometries(limbs);
 
@@ -749,6 +818,65 @@ export class RainForestEnvironment {
     } catch (e) {
       console.warn('[+4°] Poly Haven tree_stump_01 unavailable:', e);
     }
+    try {
+      const logGltf = await loader.loadAsync('./models/dead_tree_trunk.glb');
+      logGltf.scene.updateMatrixWorld(true);
+      logGltf.scene.traverse((obj) => {
+        if (!this.phDeadLogGeo && obj instanceof THREE.Mesh && obj.geometry) {
+          const g = obj.geometry.clone();
+          g.applyMatrix4(obj.matrixWorld);
+          g.computeBoundingBox();
+          this.phDeadLogYMin = g.boundingBox ? g.boundingBox.min.y : -0.03;
+          this.phDeadLogGeo = g;
+          this.phDeadLogMat = tunePropMat(Array.isArray(obj.material) ? obj.material[0] : obj.material);
+        }
+      });
+    } catch (e) {
+      console.warn('[+4°] Poly Haven dead_tree_trunk unavailable:', e);
+    }
+    try {
+      const barGltf = await loader.loadAsync('./models/concrete_road_barrier_02.glb');
+      barGltf.scene.updateMatrixWorld(true);
+      barGltf.scene.traverse((obj) => {
+        if (!this.phBarrierGeo && obj instanceof THREE.Mesh && obj.geometry) {
+          const g = obj.geometry.clone();
+          g.applyMatrix4(obj.matrixWorld);
+          g.computeBoundingBox();
+          this.phBarrierYMin = g.boundingBox ? g.boundingBox.min.y : 0;
+          this.phBarrierGeo = g;
+          const m = tunePropMat(Array.isArray(obj.material) ? obj.material[0] : obj.material);
+          m.roughness = 0.88;
+          this.phBarrierMat = m;
+        }
+      });
+    } catch (e) {
+      console.warn('[+4°] Poly Haven concrete_road_barrier_02 unavailable:', e);
+    }
+    try {
+      const sapGltf = await loader.loadAsync('./models/fir_sapling.glb');
+      sapGltf.scene.updateMatrixWorld(true);
+      let yMin = 99;
+      sapGltf.scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && obj.geometry) {
+          const g = obj.geometry.clone();
+          g.applyMatrix4(obj.matrixWorld);
+          g.computeBoundingBox();
+          if (g.boundingBox) yMin = Math.min(yMin, g.boundingBox.min.y);
+          const orig = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+          const m = (orig as THREE.MeshStandardMaterial).clone();
+          m.roughness = 0.94;
+          m.metalness = 0.0;
+          m.envMapIntensity = 0.04;
+          const isTwig = (m.name || '').includes('twig');
+          if (isTwig) m.side = THREE.DoubleSide;
+          this.attachSnowShader(m, 0.48, 'vec3(0.32, 0.40, 0.52)', 0.0, isTwig);
+          this.phSaplingParts.push({ geo: g, mat: m });
+        }
+      });
+      if (Number.isFinite(yMin)) this.phSaplingYMin = yMin;
+    } catch (e) {
+      console.warn('[+4°] Poly Haven fir_sapling unavailable:', e);
+    }
   }
 
   /**
@@ -970,7 +1098,7 @@ export class RainForestEnvironment {
           float macro = puddleFbm(wp * vec2(0.28, 0.17));
           float detail = vNoise(wp * 0.82 + 4.1) * 0.16;
           float field = macro + detail + attr * 0.09;
-          return smoothstep(0.66, 0.84, field) * roadStay * wetActive;
+          return smoothstep(0.60, 0.79, field) * roadStay * wetActive;
         }
         // Subtle crisp raindrop ripple rings strictly inside puddles
         float puddleRipple(vec2 wp, float t) {
@@ -1076,33 +1204,31 @@ export class RainForestEnvironment {
           puddleSpec += vec3(0.95, 0.91, 0.82) * beamMask * pMaskE * (0.40 + 0.60 * fresnel) * 0.085 * uHeadlightAmt;
         }
 
-        // 2. Dynamic night passing shadow sweep moving forward across asphalt from overhead poles!
+        // 2. Subtle dynamic night passing shadow sweep moving forward across asphalt from overhead poles
         vec3 relCar = vWorldPosP - uCarPosW;
         float aheadDist = dot(relCar.xz, uCarFwdW.xz);
         float sideDist = length(relCar.xz - uCarFwdW.xz * aheadDist);
         float sweepMask = smoothstep(-2.0, 1.0, aheadDist) * (1.0 - smoothstep(14.0, 58.0, aheadDist)) * (1.0 - smoothstep(2.8, 8.6, sideDist));
         float shadowWave = 0.5 + 0.5 * sin(aheadDist * 0.25 - uShadowSweepPhase * 0.165);
-        float shadowDip = mix(1.0, 0.42 + 0.58 * shadowWave, sweepMask * 0.85);
+        float shadowDip = mix(1.0, 0.68 + 0.32 * shadowWave, sweepMask * 0.65);
 
-        // 3. Selective dark-water puddle reflection (headlights & streetlamps pop — NO flat sky-blue sticker tint!)
+        // 3. Physically-grounded puddle reflection showing real forest silhouettes, sky, edges & lamps!
         vec3 reflCol = vec3(0.0);
         if (pMaskE > 0.02) {
           vec2 reflUv = vReflCoord.xy / max(0.001, vReflCoord.w);
-          reflUv += vec2(rip * 0.0024 + (normal.x * 0.009), rip * 0.0015 + (normal.y * 0.006));
+          reflUv += vec2(rip * 0.0028 + (normal.x * 0.008), rip * 0.0018 + (normal.y * 0.005));
           if (reflUv.x >= 0.0 && reflUv.x <= 1.0 && reflUv.y >= 0.0 && reflUv.y <= 1.0) {
             vec3 r0 = texture2D(uReflectionMap, reflUv).rgb;
-            vec3 r1 = texture2D(uReflectionMap, clamp(reflUv + vec2(0.0, 0.007), 0.0, 1.0)).rgb;
-            vec3 r2 = texture2D(uReflectionMap, clamp(reflUv - vec2(0.0, 0.007), 0.0, 1.0)).rgb;
-            vec3 rRaw = (r0 * 0.52 + (r1 + r2) * 0.24);
-            // Suppress dull flat blue sky wash; let genuine light sources reflect clearly!
-            float rLuma = dot(rRaw, vec3(0.2126, 0.7152, 0.0722));
-            float hiBoost = mix(0.20, 0.92, smoothstep(0.08, 0.55, rLuma));
-            reflCol = min(rRaw * hiBoost * vec3(0.72, 0.76, 0.84), vec3(0.45));
+            vec3 r1 = texture2D(uReflectionMap, clamp(reflUv + vec2(0.0, 0.0055), 0.0, 1.0)).rgb;
+            vec3 r2 = texture2D(uReflectionMap, clamp(reflUv - vec2(0.0, 0.0055), 0.0, 1.0)).rgb;
+            vec3 rRaw = (r0 * 0.58 + (r1 + r2) * 0.21);
+            // Keep real dark forest/tree canopies, twilight sky & road edges intact — only gently cap HDR glare!
+            reflCol = min(rRaw * vec3(0.92, 0.96, 1.02), vec3(1.15));
           }
-          reflCol += vec3(0.18, 0.22, 0.28) * rip * 0.16;
+          reflCol += vec3(0.18, 0.23, 0.30) * rip * 0.15;
         }
-        float reflWeight = pMaskE * fresnel * min(0.55, uReflectionStrength * 1.25);
-        float distFade = 1.0 - smoothstep(45.0, 175.0, length(vViewPosition));
+        float reflWeight = pMaskE * fresnel * min(0.76, uReflectionStrength * 1.55);
+        float distFade = 1.0 - smoothstep(55.0, 185.0, length(vViewPosition));
         totalEmissiveRadiance += (areaLight * shadowDip + puddleSpec + reflCol * reflWeight) * distFade;
         `
       );
@@ -1164,10 +1290,10 @@ export class RainForestEnvironment {
     this.spruceMat = new THREE.MeshStandardMaterial({
       map: createSpruceBoughTexture(),
       color: 0xffffff, // Tinted per-instance via setColorAt!
-      roughness: 0.98,
+      roughness: 0.96,
       metalness: 0.0,
       alphaTest: 0.45,
-      envMapIntensity: 0.02,
+      envMapIntensity: 0.07,
       side: THREE.DoubleSide,
     });
     this.attachSnowShader(this.spruceMat, 0.56, 'vec3(0.28, 0.35, 0.46)', 0.0, true);
@@ -1186,10 +1312,10 @@ export class RainForestEnvironment {
     this.leafMat = new THREE.MeshStandardMaterial({
       map: createLeafClusterTexture(),
       color: 0xffffff, // Tinted per-instance!
-      roughness: 0.98,
+      roughness: 0.96,
       metalness: 0.0,
       alphaTest: 0.46,
-      envMapIntensity: 0.02,
+      envMapIntensity: 0.07,
       side: THREE.DoubleSide,
     });
     this.attachSnowShader(this.leafMat, 0.52, 'vec3(0.28, 0.35, 0.46)', 0.02, true);
@@ -1197,10 +1323,10 @@ export class RainForestEnvironment {
     this.grassMat = new THREE.MeshStandardMaterial({
       map: createGrassClumpTexture(),
       color: 0xffffff,
-      roughness: 0.94,
+      roughness: 0.92,
       metalness: 0.0,
       alphaTest: 0.48,
-      envMapIntensity: 0.04,
+      envMapIntensity: 0.08,
       side: THREE.DoubleSide,
     });
     this.attachSnowShader(this.grassMat, -0.1, 'vec3(0.32, 0.39, 0.50)', 0.28);
@@ -1288,7 +1414,7 @@ export class RainForestEnvironment {
     this.scene.add(this.hemiLight);
 
     // Car-tracking directional moonlight casting crisp non-boxy shadows for CAR + TREES + POLES + GUARDRAILS!
-    this.moonLight = new THREE.DirectionalLight(0xb8d4f4, 1.24);
+    this.moonLight = new THREE.DirectionalLight(0xc2dcf8, 1.56);
     this.moonLight.position.set(-14, 18, -10);
     this.moonLight.castShadow = this.shadowsEnabled;
     this.moonLight.shadow.mapSize.set(Math.min(2048, Math.max(1024, shadowMapSize)), Math.min(2048, Math.max(1024, shadowMapSize)));
@@ -1298,13 +1424,13 @@ export class RainForestEnvironment {
     this.moonLight.shadow.camera.right = 24;
     this.moonLight.shadow.camera.top = 24;
     this.moonLight.shadow.camera.bottom = -24;
-    this.moonLight.shadow.bias = -0.00028;
-    this.moonLight.shadow.normalBias = 0.022;
-    this.moonLight.shadow.radius = 1.75;
+    this.moonLight.shadow.bias = -0.00022;
+    this.moonLight.shadow.normalBias = 0.018;
+    this.moonLight.shadow.radius = 1.6;
     this.scene.add(this.moonLight, this.moonLight.target);
 
     // Tight-frustum dynamic streetlight shadow caster (sweeps crisply across wet road & trees!)
-    this.lampShadowLight = new THREE.DirectionalLight(0xffb454, 2.55);
+    this.lampShadowLight = new THREE.DirectionalLight(0xffb454, 2.85);
     this.lampShadowLight.castShadow = this.shadowsEnabled && this.shadowMode === 'dynamic';
     this.lampShadowLight.shadow.mapSize.set(Math.min(1024, shadowMapSize), Math.min(1024, shadowMapSize));
     this.lampShadowLight.shadow.camera.near = 1;
@@ -1313,9 +1439,9 @@ export class RainForestEnvironment {
     this.lampShadowLight.shadow.camera.right = 14;
     this.lampShadowLight.shadow.camera.top = 14;
     this.lampShadowLight.shadow.camera.bottom = -14;
-    this.lampShadowLight.shadow.bias = -0.00032;
-    this.lampShadowLight.shadow.normalBias = 0.022;
-    this.lampShadowLight.shadow.radius = 1.9;
+    this.lampShadowLight.shadow.bias = -0.00024;
+    this.lampShadowLight.shadow.normalBias = 0.018;
+    this.lampShadowLight.shadow.radius = 1.65;
     this.scene.add(this.lampShadowLight, this.lampShadowLight.target);
 
     const skyGeo = new THREE.SphereGeometry(360, 32, 18);
@@ -1605,7 +1731,7 @@ export class RainForestEnvironment {
     }
 
     if (mode === 'rain') {
-      this.worldUniforms.uReflectionStrength.value = 0.40;
+      this.worldUniforms.uReflectionStrength.value = 0.44;
       this.worldUniforms.uSnowAmount.value = 0.0;
       this.warmConeMat.uniforms.uOpacity.value = 0.068;
       this.coolConeMat.uniforms.uOpacity.value = 0.052;
@@ -1615,9 +1741,9 @@ export class RainForestEnvironment {
       this.skyUniforms.uMoonStrength.value = 0.26;
       this.hemiLight.color.setHex(0x46668d);
       this.hemiLight.groundColor.setHex(0x0b1016);
-      this.hemiLight.intensity = 0.34;
-      this.moonLight.color.setHex(0xb4d0f2);
-      this.moonLight.intensity = 1.18;
+      this.hemiLight.intensity = 0.33;
+      this.moonLight.color.setHex(0xc2dcf8);
+      this.moonLight.intensity = 1.56;
     } else if (mode === 'foggy') {
       this.worldUniforms.uReflectionStrength.value = 0.16;
       this.worldUniforms.uSnowAmount.value = 0.0;
@@ -1720,6 +1846,19 @@ export class RainForestEnvironment {
     for (const ch of this.chunks.values()) ch.group.visible = visible;
   }
 
+  public setChunksVisibleNear(x: number, z: number, radius: number): void {
+    const r2 = radius * radius;
+    for (const ch of this.chunks.values()) {
+      const dx = ch.center.x - x;
+      const dz = ch.center.z - z;
+      ch.group.visible = dx * dx + dz * dz <= (radius + ch.radius) * (radius + ch.radius) || dx * dx + dz * dz <= r2;
+    }
+  }
+
+  public getReflectionTexture(): THREE.Texture {
+    return this.reflectionRT.texture;
+  }
+
   public cullChunksForCamera(cam: THREE.PerspectiveCamera): void {
     this.tmpProjScreen.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
     this.tmpFrustum.setFromProjectionMatrix(this.tmpProjScreen);
@@ -1747,9 +1886,12 @@ export class RainForestEnvironment {
     hideObj?: THREE.Object3D
   ): void {
     if (this.reflectionScale < 0.02 || this.worldUniforms.uReflectionStrength.value < 0.04) return;
-    // Scale planar reflection update cadence: 720p (<=0.36x) updates every 3rd frame; 1080p updates every 2nd frame
-    const reflStride = this.reflectionScale <= 0.36 ? 3 : 2;
-    if (++this.reflTick % reflStride !== 0) return;
+    // Always capture on very first call so puddles aren't blank black; afterwards stride per preset
+    if (this.reflSeeded) {
+      const reflStride = this.reflectionScale <= 0.36 ? 3 : 2;
+      if (++this.reflTick % reflStride !== 0) return;
+    }
+    this.reflSeeded = true;
     this.reflectionCamera.fov = mainCam.fov;
     this.reflectionCamera.aspect = mainCam.aspect;
     this.reflectionCamera.near = mainCam.near;
@@ -1896,10 +2038,11 @@ export class RainForestEnvironment {
     terrMesh.receiveShadow = true;
     group.add(terrMesh);
 
-    // 2. Realistic Multi-Species Boreal Forest (Norway Spruce + inner core + Alder + Silver Birch!)
+    // 2. Varied Multi-Species Boreal Forest (Norway Spruce + Tall Scots Pine + Alder + Silver Birch + Young Fir Saplings!)
     const trees = track.getTreesInRange(s0, s1, this.treeDensity * 0.94);
     if (trees.length > 0) {
-      const spruces = trees.filter((t) => t.variant < 2);
+      const spruces = trees.filter((t) => t.variant === 0);
+      const boreals = trees.filter((t) => t.variant === 1);
       const alders = trees.filter((t) => t.variant === 2);
       const birches = trees.filter((t) => t.variant === 3);
 
@@ -1913,13 +2056,13 @@ export class RainForestEnvironment {
         const cIM = new THREE.InstancedMesh(this.spruceCoreGeo, this.spruceCoreMat, list.length);
         const fIM = new THREE.InstancedMesh(this.spruceFoliageGeo, this.spruceMat, list.length);
         tIM.castShadow = this.shadowsEnabled;
-        fIM.castShadow = false; // trunk/pole/guardrail/car shadows stay crisp at high FPS (avoids alpha-test shadow bottleneck!)
+        fIM.castShadow = false;
         fIM.receiveShadow = true;
         list.forEach((t, i) => {
           this.tmpDummy.position.set(t.x, t.y - 0.15, t.z);
-          this.tmpDummy.rotation.set(Math.sin(t.id * 1.3) * 0.03, t.rotY, Math.cos(t.id * 0.9) * 0.03);
-          const sc = t.scale * 0.96;
-          this.tmpDummy.scale.set(sc, sc * (0.9 + (t.id % 5) * 0.07), sc);
+          this.tmpDummy.rotation.set(Math.sin(t.id * 1.3) * 0.04, t.rotY, Math.cos(t.id * 0.9) * 0.04);
+          const sc = t.scale * (0.86 + (t.id % 4) * 0.09);
+          this.tmpDummy.scale.set(sc * (0.9 + (t.id % 3) * 0.08), sc * (0.88 + (t.id % 5) * 0.07), sc * (0.9 + ((t.id + 1) % 3) * 0.08));
           this.tmpDummy.updateMatrix();
           tIM.setMatrixAt(i, this.tmpDummy.matrix);
           cIM.setMatrixAt(i, this.tmpDummy.matrix);
@@ -1937,6 +2080,33 @@ export class RainForestEnvironment {
         group.add(tIM, cIM, fIM);
       };
 
+      const addBorealPine = (list: typeof trees) => {
+        if (list.length === 0) return;
+        const tIM = new THREE.InstancedMesh(this.borealTrunkGeo, this.barkMat, list.length);
+        const fIM = new THREE.InstancedMesh(this.borealFoliageGeo, this.spruceMat, list.length);
+        tIM.castShadow = this.shadowsEnabled;
+        fIM.castShadow = false;
+        fIM.receiveShadow = true;
+        list.forEach((t, i) => {
+          this.tmpDummy.position.set(t.x, t.y - 0.16, t.z);
+          this.tmpDummy.rotation.set(Math.sin(t.id * 2.1) * 0.055, t.rotY + 1.1, Math.cos(t.id * 1.7) * 0.05);
+          const sc = t.scale * (0.85 + (t.id % 5) * 0.08);
+          this.tmpDummy.scale.set(sc * 0.94, sc * (0.94 + (t.id % 4) * 0.09), sc * 0.94);
+          this.tmpDummy.updateMatrix();
+          tIM.setMatrixAt(i, this.tmpDummy.matrix);
+          fIM.setMatrixAt(i, this.tmpDummy.matrix);
+          this.tmpColor.setHex(spruceTints[(t.id + 2) % spruceTints.length]);
+          fIM.setColorAt(i, this.tmpColor);
+          this.tmpColor.setHex(barkTints[(t.id + 1) % barkTints.length]);
+          tIM.setColorAt(i, this.tmpColor);
+        });
+        tIM.instanceMatrix.needsUpdate = true;
+        if (tIM.instanceColor) tIM.instanceColor.needsUpdate = true;
+        fIM.instanceMatrix.needsUpdate = true;
+        if (fIM.instanceColor) fIM.instanceColor.needsUpdate = true;
+        group.add(tIM, fIM);
+      };
+
       const addBroadleaf = (list: typeof trees, bark: THREE.Material) => {
         if (list.length === 0) return;
         const tIM = new THREE.InstancedMesh(this.alderTrunkGeo, bark, list.length);
@@ -1946,9 +2116,9 @@ export class RainForestEnvironment {
         fIM.receiveShadow = true;
         list.forEach((t, i) => {
           this.tmpDummy.position.set(t.x, t.y - 0.12, t.z);
-          this.tmpDummy.rotation.set(0, t.rotY, 0);
-          const sc = t.scale * 0.92;
-          this.tmpDummy.scale.set(sc, sc * (0.88 + (t.id % 4) * 0.08), sc);
+          this.tmpDummy.rotation.set(Math.sin(t.id * 1.4) * 0.04, t.rotY, Math.cos(t.id * 0.8) * 0.03);
+          const sc = t.scale * (0.84 + (t.id % 4) * 0.09);
+          this.tmpDummy.scale.set(sc * (0.92 + (t.id % 3) * 0.07), sc * (0.88 + (t.id % 4) * 0.08), sc);
           this.tmpDummy.updateMatrix();
           tIM.setMatrixAt(i, this.tmpDummy.matrix);
           fIM.setMatrixAt(i, this.tmpDummy.matrix);
@@ -1962,6 +2132,7 @@ export class RainForestEnvironment {
       };
 
       addSpruce(spruces);
+      addBorealPine(boreals);
       addBroadleaf(alders, this.barkMat);
       addBroadleaf(birches, this.birchBarkMat);
 
@@ -2069,7 +2240,7 @@ export class RainForestEnvironment {
     if (this.useRichProps && this.phStumpGeo && this.phStumpMat && (Math.abs(index) % 2 === 0)) {
       const stumpCount = 2;
       const stim = new THREE.InstancedMesh(this.phStumpGeo, this.phStumpMat, stumpCount);
-      stim.castShadow = false;
+      stim.castShadow = this.shadowsEnabled && this.treeDensity >= 0.78;
       stim.receiveShadow = true;
       for (let st = 0; st < stumpCount; st++) {
         const s = s0 + (st === 0 ? 0.28 : 0.74) * CHUNK_LEN;
@@ -2088,8 +2259,59 @@ export class RainForestEnvironment {
       group.add(stim);
     }
 
-    // 4. Globally-aligned curve delineator posts, shared-geo W-beam guardrails, instanced tabs & chevrons!
+    // Poly Haven CC0 fallen mossy dead tree trunks lying naturally alongside woodland verges
+    if (this.useRichProps && this.phDeadLogGeo && this.phDeadLogMat && (Math.abs(index) % 2 === 1)) {
+      const logCount = 2;
+      const lim = new THREE.InstancedMesh(this.phDeadLogGeo, this.phDeadLogMat, logCount);
+      lim.castShadow = this.shadowsEnabled && this.treeDensity >= 0.78;
+      lim.receiveShadow = true;
+      for (let lg = 0; lg < logCount; lg++) {
+        const s = s0 + (lg === 0 ? 0.34 : 0.80) * CHUNK_LEN;
+        const sp = track.sampleAtS(s);
+        const side: -1 | 1 = (index + lg) % 2 === 0 ? 1 : -1;
+        const dist = ROAD_HALF_WIDTH + 5.2 + lg * 2.4;
+        const gy = sp.y + getTerrainHeightOffset(s, dist, side, sp.curvature);
+        const sc = 0.92 + ((Math.abs(index) + lg) % 3) * 0.24;
+        this.tmpDummy.position.set(sp.x + sp.rx * side * dist, gy - this.phDeadLogYMin * sc - 0.04, sp.z + sp.rz * side * dist);
+        this.tmpDummy.rotation.set(0, sp.heading + 0.5 + lg * 1.1, 0.04 * side);
+        this.tmpDummy.scale.setScalar(sc);
+        this.tmpDummy.updateMatrix();
+        lim.setMatrixAt(lg, this.tmpDummy.matrix);
+      }
+      lim.instanceMatrix.needsUpdate = true;
+      group.add(lim);
+    }
+
+    // Poly Haven CC0 young fir saplings filling mid-story conifer edge (High/Ultra + Balanced)
+    if (this.useRichProps && this.phSaplingParts.length > 0) {
+      const sapCount = this.treeDensity >= 0.90 ? 5 : 3;
+      const sapMats: THREE.Matrix4[] = [];
+      for (let sf = 0; sf < sapCount; sf++) {
+        const s = s0 + ((sf + 0.5) / sapCount) * CHUNK_LEN;
+        const sp = track.sampleAtS(s);
+        const side: -1 | 1 = (sf + index) % 2 === 0 ? -1 : 1;
+        const dist = ROAD_HALF_WIDTH + 3.6 + ((sf * 3.7 + index * 1.3) % 5.8);
+        const gy = sp.y + getTerrainHeightOffset(s, dist, side, sp.curvature);
+        const sc = 1.9 + ((sf + Math.abs(index)) % 4) * 0.55;
+        this.tmpDummy.position.set(sp.x + sp.rx * side * dist, gy - this.phSaplingYMin * sc - 0.05, sp.z + sp.rz * side * dist);
+        this.tmpDummy.rotation.set(Math.sin(sf + index) * 0.03, sf * 2.1 + index * 0.9, 0);
+        this.tmpDummy.scale.set(sc * 0.95, sc * (0.9 + (sf % 3) * 0.14), sc * 0.95);
+        this.tmpDummy.updateMatrix();
+        sapMats.push(this.tmpDummy.matrix.clone());
+      }
+      for (const part of this.phSaplingParts) {
+        const simP = new THREE.InstancedMesh(part.geo, part.mat, sapMats.length);
+        simP.castShadow = false;
+        simP.receiveShadow = true;
+        for (let i = 0; i < sapMats.length; i++) simP.setMatrixAt(i, sapMats[i]);
+        simP.instanceMatrix.needsUpdate = true;
+        group.add(simP);
+      }
+    }
+
+    // 4. Globally-aligned curve delineator posts, shared-geo W-beam guardrails, concrete hairpin barriers, instanced tabs & chevrons!
     const catsEyeMatrices: THREE.Matrix4[] = [];
+    const barrierMatrices: THREE.Matrix4[] = [];
     const firstGuardS = Math.ceil(s0 / 14) * 14;
     for (let s = firstGuardS; s < s1; s += 14) {
       const sp = track.sampleAtS(s);
@@ -2158,12 +2380,32 @@ export class RainForestEnvironment {
           }
         }
       }
+      // Selective Poly Haven concrete Jersey barriers protecting steep hairpin outer apexes!
+      if (this.useRichProps && this.phBarrierGeo && this.phBarrierMat && Math.abs(sp.curvature) > 0.0112) {
+        const bx = sp.x + sp.rx * outSide * (ROAD_HALF_WIDTH + 1.05);
+        const bz = sp.z + sp.rz * outSide * (ROAD_HALF_WIDTH + 1.05);
+        const bgy = sp.y + getTerrainHeightOffset(s, ROAD_HALF_WIDTH + 1.05, outSide, sp.curvature);
+        this.tmpDummy.position.set(bx, bgy - this.phBarrierYMin - 0.03, bz);
+        this.tmpDummy.rotation.set(0, sp.heading + Math.PI * 0.5, 0);
+        this.tmpDummy.scale.set(1.0, 0.86, 1.0);
+        this.tmpDummy.updateMatrix();
+        barrierMatrices.push(this.tmpDummy.matrix.clone());
+        obstacles.push({ id: Math.round(s * 10) + 900000, x: bx, y: bgy, z: bz, radius: 0.65, kind: 'rail' });
+      }
     }
     if (catsEyeMatrices.length > 0) {
       const ceIM = new THREE.InstancedMesh(this.catsEyeGeo, this.markerReflectorMat, catsEyeMatrices.length);
       for (let i = 0; i < catsEyeMatrices.length; i++) ceIM.setMatrixAt(i, catsEyeMatrices[i]);
       ceIM.instanceMatrix.needsUpdate = true;
       group.add(ceIM);
+    }
+    if (barrierMatrices.length > 0 && this.phBarrierGeo && this.phBarrierMat) {
+      const bIM = new THREE.InstancedMesh(this.phBarrierGeo, this.phBarrierMat, barrierMatrices.length);
+      bIM.castShadow = this.shadowsEnabled;
+      bIM.receiveShadow = true;
+      for (let i = 0; i < barrierMatrices.length; i++) bIM.setMatrixAt(i, barrierMatrices[i]);
+      bIM.instanceMatrix.needsUpdate = true;
+      group.add(bIM);
     }
 
     // 5. Properly centered `poles.glb` streetlights with recessed luminaire diffuser + wide fog wash curtain (NO dot sprites!)
@@ -2247,13 +2489,17 @@ export class RainForestEnvironment {
     this.scene.remove(chunk.group);
     const shared = new Set<THREE.BufferGeometry>([
       this.poleGeo, this.spruceTrunkGeo, this.spruceFoliageGeo, this.spruceCoreGeo,
+      this.borealTrunkGeo, this.borealFoliageGeo,
       this.alderTrunkGeo, this.alderFoliageGeo, this.shrubGeo, this.grassClumpGeo,
       this.rockGeo, this.coneGeo, this.lampLensGeo,
       this.postGeo, this.signPostGeo, this.catsEyeGeo, this.wBeamUnitGeo,
       this.reflectorGeo, this.chevronGeo,
       ...this.phRockVariants.map((rv) => rv.geo),
+      ...this.phSaplingParts.map((sp) => sp.geo),
     ]);
     if (this.phStumpGeo) shared.add(this.phStumpGeo);
+    if (this.phDeadLogGeo) shared.add(this.phDeadLogGeo);
+    if (this.phBarrierGeo) shared.add(this.phBarrierGeo);
     chunk.group.traverse((obj) => {
       if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Line) {
         if (!shared.has(obj.geometry)) obj.geometry.dispose();
@@ -2593,6 +2839,46 @@ export class RainForestEnvironment {
   public dispose(): void {
     this.reset();
     this.reflectionRT.dispose();
+    const sharedGeos: Array<THREE.BufferGeometry | null | undefined> = [
+      this.poleGeo, this.spruceTrunkGeo, this.spruceFoliageGeo, this.spruceCoreGeo,
+      this.borealTrunkGeo, this.borealFoliageGeo,
+      this.alderTrunkGeo, this.alderFoliageGeo, this.shrubGeo, this.grassClumpGeo,
+      this.rockGeo, this.coneGeo, this.lampLensGeo,
+      this.postGeo, this.signPostGeo, this.catsEyeGeo, this.wBeamUnitGeo,
+      this.reflectorGeo, this.chevronGeo,
+      this.phStumpGeo, this.phDeadLogGeo, this.phBarrierGeo,
+      ...this.phRockVariants.map((rv) => rv.geo),
+      ...this.phSaplingParts.map((sp) => sp.geo),
+      this.rainMesh?.geometry, this.snowMesh?.geometry, this.mistMesh?.geometry,
+      this.skidIM?.geometry, this.debrisIM?.geometry, this.sprayIM?.geometry,
+      this.skyMesh?.geometry,
+    ];
+    for (const g of sharedGeos) g?.dispose();
+
+    const sharedMats: Array<THREE.Material | null | undefined> = [
+      this.roadMat, this.shoulderMat, this.barkMat, this.birchBarkMat,
+      this.spruceMat, this.spruceCoreMat, this.leafMat, this.grassMat, this.rockMat,
+      this.poleMat, this.guardrailWoodMat, this.guardrailPostMat, this.chevronMat,
+      this.markerPostMat, this.markerReflectorMat, this.warmBulbMat, this.coolBulbMat,
+      this.warmConeMat, this.coolConeMat, this.wireMat,
+      this.phStumpMat, this.phDeadLogMat, this.phBarrierMat,
+      ...this.phRockVariants.map((rv) => rv.mat),
+      ...this.phSaplingParts.map((sp) => sp.mat),
+      this.rainMesh?.material as THREE.Material,
+      this.snowMesh?.material as THREE.Material,
+      this.mistMesh?.material as THREE.Material,
+      this.skidIM?.material as THREE.Material,
+      this.debrisIM?.material as THREE.Material,
+      this.sprayIM?.material as THREE.Material,
+      this.skyMesh?.material as THREE.Material,
+    ];
+    for (const m of sharedMats) {
+      if (!m) continue;
+      const std = m as THREE.MeshStandardMaterial;
+      std.map?.dispose(); std.normalMap?.dispose(); std.roughnessMap?.dispose(); std.emissiveMap?.dispose();
+      m.dispose();
+    }
+
     this.scene.remove(this.rainMesh);
     this.scene.remove(this.snowMesh);
     this.scene.remove(this.mistMesh);
@@ -2602,6 +2888,9 @@ export class RainForestEnvironment {
     this.scene.remove(this.skyMesh);
     this.scene.remove(this.lampShadowLight);
     this.scene.remove(this.lampShadowLight.target);
+    this.scene.remove(this.moonLight);
+    this.scene.remove(this.moonLight.target);
+    this.scene.remove(this.hemiLight);
     for (const l of this.pooledLights) this.scene.remove(l);
   }
 }

@@ -334,6 +334,8 @@ export class GameRenderer {
   private probeCam: THREE.CubeCamera;
   private probeFace = 0;
   private probeTick = 0;
+  private probeSeeded = false;
+  private pmremRT: THREE.WebGLRenderTarget | null = null;
   private readonly prevViewProj = new THREE.Matrix4();
   private readonly currViewProj = new THREE.Matrix4();
   private readonly invViewProj = new THREE.Matrix4();
@@ -480,6 +482,8 @@ export class GameRenderer {
     hdriTex.needsUpdate = true;
 
     const rt = pmrem.fromEquirectangular(hdriTex);
+    this.pmremRT?.dispose();
+    this.pmremRT = rt;
     this.scene.environment = rt.texture;
     hdriTex.dispose();
     pmrem.dispose();
@@ -490,14 +494,16 @@ export class GameRenderer {
   }
 
   /**
-   * Lightweight real-time reflection probe update (renders 1 cube face every 2nd frame round-robin!)
-   * so passing streetlights, glowing taillights & wet sky reflect LIVE across car paint & chrome trims.
+   * Lightweight real-time reflection probe update:
+   * - Seeds ALL 6 cube faces on the very first call so car paint never reflects black unrendered faces
+   * - Afterwards renders 1 face round-robin (every 6th frame on 720p, every 3rd frame on 1080p/Ultra)
    */
   public updateEnvironmentProbe(x: number, y: number, z: number, hideA?: THREE.Object3D, hideB?: THREE.Object3D): void {
-    // Scale CubeCamera probe cadence per preset: Off on Low, every 6th frame on 720p, every 3rd frame on 1080p/Ultra
     if (this.profile.roadReflectionScale <= 0 || this.settings.roadReflectionScale <= 0) return;
-    const stride = this.settings.preset === 'medium' ? 6 : 3;
-    if (++this.probeTick % stride !== 0) return;
+    if (this.probeSeeded) {
+      const stride = this.settings.preset === 'medium' ? 6 : 3;
+      if (++this.probeTick % stride !== 0) return;
+    }
     const prevTarget = this.renderer.getRenderTarget();
     const prevA = hideA ? hideA.visible : false;
     const prevB = hideB ? hideB.visible : false;
@@ -505,12 +511,19 @@ export class GameRenderer {
     if (hideB) hideB.visible = false;
 
     this.probeCam.position.set(x, y + 1.05, z);
-    const faceCam = this.probeCam.children[this.probeFace] as THREE.PerspectiveCamera | undefined;
-    if (faceCam) {
-      this.probeCam.updateMatrixWorld(true);
-      this.renderer.setRenderTarget(this.probeRT, this.probeFace);
-      this.renderer.render(this.scene, faceCam);
-      this.probeFace = (this.probeFace + 1) % 6;
+    this.probeCam.updateMatrixWorld(true);
+    if (!this.probeSeeded) {
+      // Seed full 360° cubemap once so initial car & chrome reflections show sky + trees immediately!
+      this.probeCam.update(this.renderer, this.scene);
+      this.probeSeeded = true;
+      this.probeFace = 0;
+    } else {
+      const faceCam = this.probeCam.children[this.probeFace] as THREE.PerspectiveCamera | undefined;
+      if (faceCam) {
+        this.renderer.setRenderTarget(this.probeRT, this.probeFace);
+        this.renderer.render(this.scene, faceCam);
+        this.probeFace = (this.probeFace + 1) % 6;
+      }
     }
 
     if (hideA) hideA.visible = prevA;
@@ -730,6 +743,8 @@ export class GameRenderer {
   public dispose(): void {
     this.composer?.renderTarget2.depthTexture?.dispose();
     this.depthTex.dispose();
+    this.probeRT.dispose();
+    this.pmremRT?.dispose();
     this.composer?.dispose();
     this.renderer.dispose();
   }

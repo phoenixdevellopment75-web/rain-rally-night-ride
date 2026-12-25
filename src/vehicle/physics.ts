@@ -1,4 +1,4 @@
-import RAPIER from '@dimforge/rapier3d-compat';
+import type RAPIER_NS from '@dimforge/rapier3d-compat';
 import type { DrivingInput } from '../core/input';
 import type { WeatherMode } from '../types';
 import { getTerrainHeightOffset, ROAD_HALF_WIDTH, SHOULDER_WIDTH, type TrackGenerator } from '../world/track';
@@ -60,17 +60,37 @@ const LF = 1.355; // CG to front axle (exact 50/50!)
 const LR = 1.355; // CG to rear axle
 const HALF_TRACK = 0.83;
 const CG_HEIGHT = 0.43;
-const WHEEL_RADIUS = 0.364;
+const WHEEL_RADIUS_FRONT = 0.338;
+const WHEEL_RADIUS_REAR = 0.350;
+const WHEEL_RADIUS = 0.344;
+
+// Calibrated Corvette C7 wheel-well clearance limits (prevents tire-vs-fender clipping at every load state!)
+export const MAX_BUMP_STROKE = 0.046;
+export const MAX_REBOUND_STROKE = -0.068;
+export const MAX_STEER_LOCK_RAD = 0.32;
+export const MAX_PITCH_RAD = 0.022;
+export const MAX_ROLL_RAD = 0.026;
 
 const GEAR_RATIOS = [0, 3.22, 2.15, 1.56, 1.21, 0.96, 0.76];
 const FINAL_DRIVE = 3.68;
 const MAX_RPM = 6800;
 const IDLE_RPM = 820;
 
-// Taut tarmac-rally asymmetric coilover spring-damper tuning (ζ ≈ 0.87 — planted, crisp, zero boaty bobbing!)
-const SUSP_SPRING_K = 74.0;
-const SUSP_DAMP_BUMP = 16.4;
-const SUSP_DAMP_REBOUND = 13.0;
+// Taut tarmac-rally asymmetric coilover spring-damper + anti-roll bar tuning (ζ ≈ 0.88 — planted, crisp!)
+const SUSP_SPRING_K = 78.0;
+const SUSP_DAMP_BUMP = 17.2;
+const SUSP_DAMP_REBOUND = 13.6;
+const ARB_FRONT_SHARE = 0.56; // mild neutral-to-safe front roll stiffness bias
+
+/**
+ * Tire vertical load sensitivity: real pneumatic rubber loses slight friction efficiency as load increases,
+ * giving authentic weight-transfer balance during trail-braking and corner exit.
+ */
+function tireLoadMu(baseMu: number, axleLoadN: number): number {
+  const nominalAxle = MASS * GRAVITY * 0.5;
+  const rel = Math.max(-0.4, Math.min(0.8, (axleLoadN - nominalAxle) / nominalAxle));
+  return baseMu * (1.0 - 0.13 * rel);
+}
 
 function engineTorqueNm(rpm: number): number {
   const n = Math.max(0, Math.min(1, (rpm - IDLE_RPM) / (MAX_RPM - IDLE_RPM)));
@@ -90,8 +110,9 @@ function pacejkaLat(slipAngleRad: number, mu: number): number {
 }
 
 export class VehiclePhysics {
-  private world: RAPIER.World | null = null;
-  private chassisBody: RAPIER.RigidBody | null = null;
+  private rapier: typeof RAPIER_NS | null = null;
+  private world: RAPIER_NS.World | null = null;
+  private chassisBody: RAPIER_NS.RigidBody | null = null;
   private ready = false;
   private onImpact: (strength01: number, label: string) => void;
 
@@ -162,14 +183,22 @@ export class VehiclePhysics {
 
   private syncedMinS = -1;
   private syncedMaxS = -1;
-  private obstacleColliders = new Map<number, RAPIER.Collider>();
+  private obstacleColliders = new Map<number, RAPIER_NS.Collider>();
 
   constructor(onImpact: (strength01: number, label: string) => void) {
     this.onImpact = onImpact;
   }
 
+  public isReady(): boolean {
+    return this.ready;
+  }
+
   public async init(): Promise<void> {
+    if (this.ready) return;
+    const mod = await import('@dimforge/rapier3d-compat');
+    const RAPIER = mod.default;
     await RAPIER.init();
+    this.rapier = RAPIER;
     this.world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
     const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
       .setTranslation(0, 0.55, 0)
@@ -237,7 +266,7 @@ export class VehiclePhysics {
   }
 
   public syncNearbyColliders(track: TrackGenerator, currentS: number): void {
-    if (!this.world) return;
+    if (!this.world || !this.rapier) return;
     const minS = Math.max(0, Math.floor((currentS - 60) / 40) * 40);
     const maxS = Math.ceil((currentS + 160) / 40) * 40;
     if (minS === this.syncedMinS && maxS === this.syncedMaxS) return;
@@ -255,7 +284,7 @@ export class VehiclePhysics {
     for (const obs of track.obstacles) {
       if (this.obstacleColliders.has(obs.id)) continue;
       if ((obs.x - this.pos.x) ** 2 + (obs.z - this.pos.z) ** 2 < 170 * 170) {
-        const desc = RAPIER.ColliderDesc.cylinder(3.2, obs.radius).setTranslation(obs.x, obs.y + 3.2, obs.z);
+        const desc = this.rapier.ColliderDesc.cylinder(3.2, obs.radius).setTranslation(obs.x, obs.y + 3.2, obs.z);
         this.obstacleColliders.set(obs.id, this.world.createCollider(desc));
       }
     }
@@ -378,13 +407,13 @@ export class VehiclePhysics {
     const speedMs = Math.hypot(vFwd, vLat);
     const speedKmh = speedMs * 3.6;
 
-    // Progressive speed-sensitive steering + subtle self-aligning countersteer assist when tail slides out
-    const maxSteer = 0.52 * (1.0 - Math.min(0.66, speedKmh / 270));
+    // Progressive speed-sensitive steering calibrated to inner fender liner clearance + self-aligning countersteer
+    const maxSteer = MAX_STEER_LOCK_RAD * (1.0 - Math.min(0.54, speedKmh / 270));
     const slipRad = speedMs > 4.0 ? Math.atan2(vLat, Math.max(3.5, Math.abs(vFwd))) : 0;
     const selfAlign = Math.abs(input.steer) < 0.05 && Math.abs(vFwd) > 5.0
-      ? Math.max(-0.18, Math.min(0.18, slipRad * 0.48))
+      ? Math.max(-0.14, Math.min(0.14, slipRad * 0.44))
       : 0;
-    const targetSteer = -input.steer * maxSteer + selfAlign;
+    const targetSteer = Math.max(-MAX_STEER_LOCK_RAD, Math.min(MAX_STEER_LOCK_RAD, -input.steer * maxSteer + selfAlign));
     const steerRate = Math.abs(targetSteer) > Math.abs(this.steerAngle) ? 6.4 : 10.5;
     this.steerAngle += (targetSteer - this.steerAngle) * Math.min(1, dt * steerRate);
 
@@ -536,8 +565,12 @@ export class VehiclePhysics {
     const frontLongFrac = Math.min(0.84, Math.abs(fxFront) / Math.max(1, muBrake * fzFront));
     const frontLatAvail = Math.sqrt(Math.max(0.36, 1 - frontLongFrac * frontLongFrac * 0.72));
 
-    let fyFront = pacejkaLat(alphaFront, mu) * fzFront * frontLatAvail;
-    let fyRear = pacejkaLat(alphaRear, mu * 1.06) * fzRear * rearLatAvail;
+    // Load-sensitive Pacejka lateral grip with anti-roll bar front/rear balance transfer
+    const latLoadTotal = Math.abs(MASS * this.latG * GRAVITY * CG_HEIGHT) / (HALF_TRACK * 2);
+    const muFront = tireLoadMu(mu, fzFront + latLoadTotal * ARB_FRONT_SHARE);
+    const muRear = tireLoadMu(mu * 1.06, fzRear + latLoadTotal * (1 - ARB_FRONT_SHARE));
+    let fyFront = pacejkaLat(alphaFront, muFront) * fzFront * frontLatAvail;
+    let fyRear = pacejkaLat(alphaRear, muRear) * fzRear * rearLatAvail;
 
     const lowSpdFade = Math.min(1, speedMs / 2.2);
     fyFront *= lowSpdFade;
@@ -601,22 +634,21 @@ export class VehiclePhysics {
     this.smoothedRoadRoll += (roadRollPlane - this.smoothedRoadRoll) * (1 - Math.exp(-16 * dt));
     this.pos.y = this.smoothedGroundY;
 
-    // Composed tarmac-rally asymmetric coilover weight transfer:
-    // Subtle crisp squat on throttle (+longG) / nose-dive on brake (-longG) without exaggerated boaty dipping!
-    const targetPitch = this.smoothedRoadPitch + Math.max(-0.022, Math.min(0.022, this.longG * 0.015));
-    const targetRoll = this.smoothedRoadRoll + Math.max(-0.026, Math.min(0.026, this.latG * 0.019));
+    // Composed tarmac-rally asymmetric coilover weight transfer clamped strictly inside fender clearance envelope!
+    const targetPitch = Math.max(-MAX_PITCH_RAD, Math.min(MAX_PITCH_RAD, this.smoothedRoadPitch + Math.max(-MAX_PITCH_RAD, Math.min(MAX_PITCH_RAD, this.longG * 0.014))));
+    const targetRoll = Math.max(-MAX_ROLL_RAD, Math.min(MAX_ROLL_RAD, this.smoothedRoadRoll + Math.max(-MAX_ROLL_RAD, Math.min(MAX_ROLL_RAD, this.latG * 0.017))));
     const pitchDamp = (targetPitch - this.pitch) * this.pitchVel < 0 ? SUSP_DAMP_REBOUND : SUSP_DAMP_BUMP;
     const rollDamp = (targetRoll - this.roll) * this.rollVel < 0 ? SUSP_DAMP_REBOUND : SUSP_DAMP_BUMP;
     this.pitchVel += ((targetPitch - this.pitch) * SUSP_SPRING_K - this.pitchVel * pitchDamp) * dt;
-    this.pitch += this.pitchVel * dt;
+    this.pitch = Math.max(-MAX_PITCH_RAD * 1.15, Math.min(MAX_PITCH_RAD * 1.15, this.pitch + this.pitchVel * dt));
     this.rollVel += ((targetRoll - this.roll) * SUSP_SPRING_K - this.rollVel * rollDamp) * dt;
-    this.roll += this.rollVel * dt;
+    this.roll = Math.max(-MAX_ROLL_RAD * 1.15, Math.min(MAX_ROLL_RAD * 1.15, this.roll + this.rollVel * dt));
 
     // Subtle micro-bump chassis heave
-    const bumpExc = Math.max(-0.024, Math.min(0.024, (avgCornerY - this.smoothedGroundY) * 0.65));
-    const targetHeave = bumpExc - Math.abs(this.longG) * 0.0025;
+    const bumpExc = Math.max(-0.020, Math.min(0.020, (avgCornerY - this.smoothedGroundY) * 0.65));
+    const targetHeave = bumpExc - Math.abs(this.longG) * 0.0022;
     this.heaveVel += ((targetHeave - this.heave) * 76 - this.heaveVel * 14.5) * dt;
-    this.heave += this.heaveVel * dt;
+    this.heave = Math.max(-0.028, Math.min(0.028, this.heave + this.heaveVel * dt));
 
     // Solid roadside obstacle & highway guardrail collisions (abrupt hard stop on barriers — ZERO phasing!)
     const carRadius = 1.02;
@@ -731,13 +763,14 @@ export class VehiclePhysics {
       if (speedKmh < 12) this.driftDistanceM = 0;
     }
 
-    // Independent 4-corner spring-damper wheel articulation & realistic brake-lock / wheelspin rotation!
+    // Independent 4-corner spring-damper wheel articulation with progressive rubber bump stops
     const cornerGrounds = [gFL, gFR, gRL, gRR];
     for (let i = 0; i < this.wheels.length; i++) {
       const w = this.wheels[i];
-      const baseOmega = -fVFwd / WHEEL_RADIUS;
+      const wRad = w.isFront ? WHEEL_RADIUS_FRONT : WHEEL_RADIUS_REAR;
+      const baseOmega = -fVFwd / wRad;
       let targetOmega = baseOmega;
-      if (hbLock && !w.isFront) targetOmega = 0; // rear handbrake locks rear tires visually!
+      if (hbLock && !w.isFront) targetOmega = 0;
       else if (this.absActive && input.brake > 0.45) targetOmega = baseOmega * 0.68;
       else if (input.throttle > 0.65 && !w.isFront && speedKmh < 40 && this.drivetrain === 'rwd') targetOmega = baseOmega * 1.28;
       this.wheelSpinRates[i] += (targetOmega - this.wheelSpinRates[i]) * (1 - Math.exp(-18 * dt));
@@ -748,16 +781,28 @@ export class VehiclePhysics {
       const sz = w.isFront ? -LF : LR;
       const wg = cornerGrounds[i];
       const bodyCornerY = this.pos.y + this.heave - sz * Math.sin(this.pitch) + sx * Math.sin(this.roll);
-      const targetComp = Math.max(-0.085, Math.min(0.105, wg.y - bodyCornerY));
-      this.wheelCompVel[i] += ((targetComp - w.compression) * 92 - this.wheelCompVel[i] * 11.5) * dt;
-      w.compression = Math.max(-0.09, Math.min(0.11, w.compression + this.wheelCompVel[i] * dt));
+      // Calibrate max bump compression against real fender arch height so tire NEVER passes through body!
+      const archMaxComp = Math.min(MAX_BUMP_STROKE, (bodyCornerY - this.pos.y) + (w.isFront ? 0.068 : 0.078));
+      const targetComp = Math.max(MAX_REBOUND_STROKE, Math.min(archMaxComp, wg.y - bodyCornerY));
+      const bumpOver = Math.max(0, w.compression - 0.030);
+      const springK = 98 + bumpOver * bumpOver * 42000; // progressive rubber bump stop near upper travel
+      const dampC = this.wheelCompVel[i] > 0 ? 15.0 + bumpOver * 180 : 12.2;
+      this.wheelCompVel[i] += ((targetComp - w.compression) * springK - this.wheelCompVel[i] * dampC) * dt;
+      w.compression = Math.max(MAX_REBOUND_STROKE, Math.min(archMaxComp, w.compression + this.wheelCompVel[i] * dt));
       w.slipRatio = w.isFront ? frontLongFrac : rearLongFrac;
       w.grounded = wg.y - bodyCornerY > -0.14;
     }
   }
 
   public dispose(): void {
+    for (const col of this.obstacleColliders.values()) {
+      this.world?.removeCollider(col, true);
+    }
+    this.obstacleColliders.clear();
     this.world?.free();
     this.world = null;
+    this.chassisBody = null;
+    this.rapier = null;
+    this.ready = false;
   }
 }

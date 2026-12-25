@@ -34,16 +34,19 @@ export class AudioEngine {
   public playlist: StereoTrack[] = [];
   public currentTrackIndex = -1;
   public onStereoChange: (() => void) | null = null;
+  private onEnded = (): void => this.nextTrack();
+  private onTimeUpdate = (): void => this.onStereoChange?.();
+  private onPlayState = (): void => this.onStereoChange?.();
 
   constructor(settings: AudioSettings) {
     this.settings = { ...settings };
     this.audioEl = new Audio();
     this.audioEl.preload = 'auto';
     this.audioEl.volume = settings.muted ? 0 : settings.stereoVolume * settings.master;
-    this.audioEl.addEventListener('ended', () => this.nextTrack());
-    this.audioEl.addEventListener('timeupdate', () => this.onStereoChange?.());
-    this.audioEl.addEventListener('play', () => this.onStereoChange?.());
-    this.audioEl.addEventListener('pause', () => this.onStereoChange?.());
+    this.audioEl.addEventListener('ended', this.onEnded);
+    this.audioEl.addEventListener('timeupdate', this.onTimeUpdate);
+    this.audioEl.addEventListener('play', this.onPlayState);
+    this.audioEl.addEventListener('pause', this.onPlayState);
   }
 
   public unlock(): void {
@@ -386,9 +389,19 @@ export class AudioEngine {
 
   public dispose(): void {
     this.audioEl.pause();
+    this.audioEl.removeEventListener('ended', this.onEnded);
+    this.audioEl.removeEventListener('timeupdate', this.onTimeUpdate);
+    this.audioEl.removeEventListener('play', this.onPlayState);
+    this.audioEl.removeEventListener('pause', this.onPlayState);
+    this.audioEl.removeAttribute('src');
+    this.audioEl.load();
+    this.onStereoChange = null;
     for (const tr of this.playlist) {
       URL.revokeObjectURL(tr.url);
     }
+    this.playlist = [];
+    this.currentTrackIndex = -1;
     this.ctx?.close().catch(() => {});
+    this.ctx = null;
   }
 }

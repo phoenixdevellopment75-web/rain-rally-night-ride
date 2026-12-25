@@ -13,6 +13,25 @@ import {
 const SETTINGS_KEY = 'plus4_settings_v1';
 const BOARD_KEY = 'plus4_leaderboard_v1';
 const PLAYERS_KEY = 'plus4_players_v1';
+const PLAYER_ID_KEY = 'plus4_player_id_v1';
+
+/**
+ * Generates or retrieves a random non-identifying pseudonymous player ID stored only locally.
+ * Contains no email, IP, device fingerprint, or auth credentials.
+ */
+export function getPseudonymousPlayerId(): string {
+  try {
+    const cur = localStorage.getItem(PLAYER_ID_KEY);
+    if (cur && /^[a-z0-9-]{12,48}$/i.test(cur)) return cur;
+    const next = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `p-${crypto.randomUUID()}`
+      : `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    localStorage.setItem(PLAYER_ID_KEY, next);
+    return next;
+  } catch {
+    return `p-anon-${Math.random().toString(36).slice(2, 12)}`;
+  }
+}
 
 function normalizePlayerName(raw: string): string {
   const trimmed = raw.trim().replace(/\s+/g, ' ').slice(0, 24);
@@ -205,98 +224,6 @@ export function recordLeaderboardRun(
     // ignore
   }
   return merged;
-}
-
-export function exportLeaderboardJson(): string {
-  return JSON.stringify(
-    {
-      schema: 'rain-rally-leaderboard-v1',
-      exportedAt: new Date().toISOString(),
-      players: loadPlayers(),
-      runs: loadLeaderboard(),
-    },
-    null,
-    2
-  );
-}
-
-export function importLeaderboardJson(rawJson: string): { playersAdded: number; runsAdded: number } {
-  const parsed = JSON.parse(rawJson) as { players?: RegisteredPlayer[]; runs?: LeaderboardEntry[] };
-  if (!parsed || (!Array.isArray(parsed.players) && !Array.isArray(parsed.runs))) {
-    throw new Error('Invalid leaderboard file format.');
-  }
-
-  let playersAdded = 0;
-  let runsAdded = 0;
-
-  if (Array.isArray(parsed.players)) {
-    const cur = loadPlayers();
-    const byId = new Map(cur.map((p) => [p.id, p]));
-    for (const p of parsed.players) {
-      if (!p || typeof p.name !== 'string') continue;
-      const id = makePlayerId(p.name);
-      const ex = byId.get(id);
-      if (ex) {
-        ex.country = normalizeCountry(p.country || ex.country);
-        ex.runsCount = Math.max(ex.runsCount, Number(p.runsCount) || 0);
-        ex.totalDistanceM = Math.max(ex.totalDistanceM, Number(p.totalDistanceM) || 0);
-        ex.bestRallyMeters = Math.max(ex.bestRallyMeters, Number(p.bestRallyMeters) || 0);
-        ex.topSpeedKmh = Math.max(ex.topSpeedKmh, Number(p.topSpeedKmh) || 0);
-        if (typeof p.bestSprintMs === 'number' && p.bestSprintMs > 0) {
-          ex.bestSprintMs = ex.bestSprintMs === null ? p.bestSprintMs : Math.min(ex.bestSprintMs, p.bestSprintMs);
-        }
-      } else {
-        byId.set(id, {
-          id,
-          name: normalizePlayerName(p.name),
-          country: normalizeCountry(p.country || 'XX'),
-          carColor: typeof p.carColor === 'string' ? p.carColor : DEFAULT_TUNING.carColor,
-          carFinish: p.carFinish ?? DEFAULT_TUNING.carFinish,
-          runsCount: Math.max(0, Number(p.runsCount) || 0),
-          totalDistanceM: Math.max(0, Number(p.totalDistanceM) || 0),
-          bestRallyMeters: Math.max(0, Number(p.bestRallyMeters) || 0),
-          bestSprintMs: typeof p.bestSprintMs === 'number' && p.bestSprintMs > 0 ? p.bestSprintMs : null,
-          topSpeedKmh: Math.max(0, Number(p.topSpeedKmh) || 0),
-          joinedAt: typeof p.joinedAt === 'string' ? p.joinedAt : new Date().toISOString(),
-          lastActiveAt: typeof p.lastActiveAt === 'string' ? p.lastActiveAt : new Date().toISOString(),
-        });
-        playersAdded++;
-      }
-    }
-    savePlayers([...byId.values()]);
-  }
-
-  if (Array.isArray(parsed.runs)) {
-    const curRuns = loadLeaderboard();
-    const seen = new Set(curRuns.map((r) => r.id));
-    for (const r of parsed.runs) {
-      if (!r || typeof r.id !== 'string' || seen.has(r.id) || (r.mode !== 'rally' && r.mode !== 'sprint')) continue;
-      if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
-      curRuns.push({
-        id: r.id,
-        playerId: r.playerId ?? makePlayerId(String(r.name ?? 'Driver')),
-        name: normalizePlayerName(String(r.name ?? 'Driver')),
-        country: normalizeCountry(String(r.country ?? 'XX')),
-        mode: r.mode,
-        value: r.value,
-        date: typeof r.date === 'string' ? r.date : new Date().toISOString(),
-        seed: r.seed,
-        carColor: r.carColor,
-        topSpeedKmh: typeof r.topSpeedKmh === 'number' ? r.topSpeedKmh : undefined,
-      });
-      seen.add(r.id);
-      runsAdded++;
-    }
-    const rally = curRuns.filter((e) => e.mode === 'rally').sort((a, b) => b.value - a.value).slice(0, 60);
-    const sprint = curRuns.filter((e) => e.mode === 'sprint').sort((a, b) => a.value - b.value).slice(0, 60);
-    try {
-      localStorage.setItem(BOARD_KEY, JSON.stringify([...rally, ...sprint]));
-    } catch {
-      // ignore
-    }
-  }
-
-  return { playersAdded, runsAdded };
 }
 
 export function formatTimeMs(ms: number): string {

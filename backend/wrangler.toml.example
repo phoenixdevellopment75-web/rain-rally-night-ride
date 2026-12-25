@@ -1,0 +1,16 @@
+name = "rain-rally-leaderboard-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# Copy to wrangler.toml after creating your D1 database:
+#   npx wrangler d1 create rain-rally-db
+# Then paste your database_id below and set secret:
+#   npx wrangler secret put RUN_TOKEN_SECRET
+
+[vars]
+ALLOWED_ORIGIN = "https://phoenixdevellopment75-web.github.io"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "rain-rally-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"

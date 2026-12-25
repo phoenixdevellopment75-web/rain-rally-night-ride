@@ -9,7 +9,7 @@ export default defineConfig({
   },
   build: {
     target: 'es2022',
-    chunkSizeWarningLimit: 3500,
+    chunkSizeWarningLimit: 500,
     assetsInlineLimit: 0,
     rolldownOptions: {
       output: {
