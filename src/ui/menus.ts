@@ -10,13 +10,18 @@ import {
   upsertPlayer,
 } from '../storage';
 import {
+  CAR_CATALOG,
   DEFAULT_SEAT_BASE,
   DEFAULT_SEAT_SPEED,
   DEFAULT_TUNING,
+  RIM_STYLES,
+  UNAVAILABLE_REQUESTED_CARS,
+  type CarId,
   type GameMode,
   type InputMode,
   type LeaderboardEntry,
   type PaintFinish,
+  type RimStyleId,
   type StoredSettings,
   type WeatherMode,
 } from '../types';
@@ -44,7 +49,7 @@ export class MenuSystem {
   private returnModal: ActiveModal = 'none';
   private activeModal: ActiveModal = 'none';
   private selectedMode: GameMode = 'rally';
-  private settingsTab: 'graphics' | 'tune' | 'controls' | 'audio' | 'seat' = 'graphics';
+  private settingsTab: 'garage' | 'graphics' | 'tune' | 'controls' | 'audio' | 'seat' = 'graphics';
   private seatTab: 'base' | 'speed' = 'base';
   private boardTab: 'players' | GameMode = 'rally';
   private boardSearch = '';
@@ -214,6 +219,11 @@ export class MenuSystem {
     this.openModal('settings');
   }
 
+  public openGarageModal(): void {
+    this.settingsTab = 'garage';
+    this.openModal('settings');
+  }
+
   public refreshStereoIfOpen(): void {
     if (this.activeModal === 'stereo') this.renderModal();
   }
@@ -272,6 +282,7 @@ export class MenuSystem {
         </div>
 
         <nav class="menu-links" aria-label="Secondary menu">
+          <button class="text-btn" data-act="garage">Garage</button>
           <button class="text-btn" data-act="board">Leaderboard</button>
           <button class="text-btn" data-act="tune">Tune</button>
           <button class="text-btn" data-act="settings">Settings</button>
@@ -302,6 +313,7 @@ export class MenuSystem {
     this.menuLayer.querySelectorAll('[data-act="settings"]').forEach((el) =>
       el.addEventListener('click', () => this.openModal('settings'))
     );
+    this.menuLayer.querySelector('[data-act="garage"]')?.addEventListener('click', () => this.openGarageModal());
     this.menuLayer.querySelector('[data-act="tune"]')?.addEventListener('click', () => this.openTuneModal());
     this.menuLayer.querySelector('[data-act="weather"]')?.addEventListener('click', () => {
       const order: WeatherMode[] = ['rain', 'foggy', 'snow', 'clear'];
@@ -591,7 +603,52 @@ export class MenuSystem {
     const s = this.settings;
     let body = '';
 
-    if (this.settingsTab === 'graphics') {
+    if (this.settingsTab === 'garage') {
+      body = `
+        <div class="garage-section-label">Selectable Vehicles</div>
+        <div class="garage-list">
+          ${CAR_CATALOG.map((car) => {
+            const active = s.selectedCar === car.id;
+            return `
+              <button class="garage-card ${active ? 'active' : ''}" data-car-id="${car.id}">
+                <div class="garage-card-head">
+                  <span class="garage-card-name">${this.escapeHtml(car.name)}</span>
+                  <span class="garage-card-tag">${active ? 'ACTIVE' : car.drivetrainDefault.toUpperCase()}</span>
+                </div>
+                <div class="garage-card-sub">${this.escapeHtml(car.subtitle)}</div>
+                <div class="garage-card-meta">${car.massKg} kg · WB ${car.wheelbaseM.toFixed(2)} m · ${this.escapeHtml(car.sourceLabel)}</div>
+              </button>
+            `;
+          }).join('')}
+        </div>
+
+        ${UNAVAILABLE_REQUESTED_CARS.length > 0 ? `
+          <div class="garage-section-label" style="margin-top:14px">Requested Models Requiring Sketchfab Login</div>
+          <div class="garage-list">
+            ${UNAVAILABLE_REQUESTED_CARS.map((u) => `
+              <div class="garage-card unavailable">
+                <div class="garage-card-head">
+                  <span class="garage-card-name">${this.escapeHtml(u.name)}</span>
+                  <span class="garage-card-tag">LOCKED</span>
+                </div>
+                <div class="garage-card-sub">${this.escapeHtml(u.author)} · ${this.escapeHtml(u.license)}</div>
+                <div class="garage-card-meta">${this.escapeHtml(u.note)}</div>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+
+        <div class="garage-section-label" style="margin-top:14px">Wheel Rim Style (5 Options · Shared Tires)</div>
+        <div class="garage-rim-grid">
+          ${RIM_STYLES.map((r) => `
+            <button class="garage-rim-btn ${s.tuning.rimStyle === r.id ? 'active' : ''}" data-rim-style="${r.id}">
+              <span>${this.escapeHtml(r.name)}</span>
+              <small>${this.escapeHtml(r.source)}</small>
+            </button>
+          `).join('')}
+        </div>
+      `;
+    } else if (this.settingsTab === 'graphics') {
       const g = s.graphics;
       const weatherOpts: WeatherMode[] = ['rain', 'foggy', 'snow', 'clear'];
       const reflOpts: Array<{ label: string; val: number }> = [
@@ -720,6 +777,22 @@ export class MenuSystem {
             ${finishes.map((f) => `<button class="seg-btn ${t.rimFinish === f ? 'active' : ''}" data-finish-target="rimFinish" data-fin="${f}">${f}</button>`).join('')}
           </div>
         </div>
+        <div class="tune-section" style="margin-top:8px">
+          <div class="tune-head">
+            <span class="setting-label">Brake caliper color (6-piston)</span>
+            <input type="color" value="${t.caliperColor || '#9c171b'}" data-tune-color="caliperColor" class="color-pick" />
+          </div>
+          <div class="swatch-row">
+            ${[
+              { name: 'Racing Red', hex: '#9c171b' },
+              { name: 'Amber Gold', hex: '#c87d1c' },
+              { name: 'Cobalt Blue', hex: '#14559a' },
+              { name: 'Acid Yellow', hex: '#c9a614' },
+              { name: 'Satin Silver', hex: '#9ea6b2' },
+              { name: 'Graphite', hex: '#282d35' },
+            ].map((sw) => `<button class="swatch-btn ${(t.caliperColor || '#9c171b').toLowerCase() === sw.hex ? 'active' : ''}" style="background:${sw.hex}" title="${sw.name}" data-swatch-target="caliperColor" data-hex="${sw.hex}"></button>`).join('')}
+          </div>
+        </div>
         <div class="btn-row">
           <button class="secondary-btn" data-act="tune-reset">Reset paint &amp; rims</button>
         </div>
@@ -811,11 +884,12 @@ export class MenuSystem {
           <button class="text-btn" data-act="close">Done (Esc)</button>
         </div>
         <div class="tabs">
+          <button class="tab-btn ${this.settingsTab === 'garage' ? 'active' : ''}" data-tab="garage">Garage</button>
           <button class="tab-btn ${this.settingsTab === 'graphics' ? 'active' : ''}" data-tab="graphics">Graphics</button>
           <button class="tab-btn ${this.settingsTab === 'tune' ? 'active' : ''}" data-tab="tune">Tune</button>
           <button class="tab-btn ${this.settingsTab === 'audio' ? 'active' : ''}" data-tab="audio">Audio</button>
           <button class="tab-btn ${this.settingsTab === 'controls' ? 'active' : ''}" data-tab="controls">Controls</button>
-          <button class="tab-btn ${this.settingsTab === 'seat' ? 'active' : ''}" data-tab="seat">Seat &amp; lens</button>
+          <button class="tab-btn ${this.settingsTab === 'seat' ? 'active' : ''}" data-tab="seat">Seat</button>
         </div>
         ${body}
         <div class="modal-dev-credit">Developed by <strong>Phoenix</strong> · Rain Rally Night Ride</div>
@@ -847,9 +921,27 @@ export class MenuSystem {
         this.renderModal();
       })
     );
+    root.querySelectorAll('[data-car-id]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const id = (b as HTMLElement).dataset.carId as CarId;
+        const spec = CAR_CATALOG.find((c) => c.id === id);
+        if (!spec) return;
+        this.settings.selectedCar = id;
+        this.settings.drivetrain = spec.drivetrainDefault;
+        this.cb.onSettingsChanged(this.settings);
+        this.renderModal();
+      })
+    );
+    root.querySelectorAll('[data-rim-style]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.settings.tuning.rimStyle = (b as HTMLElement).dataset.rimStyle as RimStyleId;
+        this.cb.onSettingsChanged(this.settings);
+        this.renderModal();
+      })
+    );
     root.querySelectorAll('[data-swatch-target]').forEach((b) =>
       b.addEventListener('click', () => {
-        const key = (b as HTMLElement).dataset.swatchTarget as 'carColor' | 'rimColor';
+        const key = (b as HTMLElement).dataset.swatchTarget as 'carColor' | 'rimColor' | 'caliperColor';
         const hex = (b as HTMLElement).dataset.hex || '#8d1014';
         this.settings.tuning[key] = hex;
         this.cb.onSettingsChanged(this.settings);
@@ -858,7 +950,7 @@ export class MenuSystem {
     );
     root.querySelectorAll('[data-tune-color]').forEach((el) =>
       el.addEventListener('input', (e) => {
-        const key = (el as HTMLElement).dataset.tuneColor as 'carColor' | 'rimColor';
+        const key = (el as HTMLElement).dataset.tuneColor as 'carColor' | 'rimColor' | 'caliperColor';
         this.settings.tuning[key] = (e.target as HTMLInputElement).value;
         this.cb.onSettingsChanged(this.settings);
       })

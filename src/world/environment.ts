@@ -176,9 +176,9 @@ export class RainForestEnvironment {
   private readonly hiddenRoadBuf: THREE.Object3D[] = [];
   private readonly sortedLampsBuf: LampPostSpec[] = [];
 
-  // Zero-GC soft translucent tire-spray mist plume pool (1 draw call!)
-  private readonly maxSpray = 48;
-  private activeSprayMax = 32;
+  // Zero-GC soft translucent tire-spray rooster-tail mist plume pool (1 draw call!)
+  private readonly maxSpray = 96;
+  private activeSprayMax = 72;
   private sprayIM!: THREE.InstancedMesh;
   private sprayPos!: Float32Array;
   private sprayVel!: Float32Array;
@@ -658,15 +658,15 @@ export class RainForestEnvironment {
    * Sparse and low so taillights and road edges remain crystal clear.
    */
   private initTireSprayPool(): void {
-    const p1 = new THREE.PlaneGeometry(0.95, 0.72);
-    const p2 = new THREE.PlaneGeometry(0.95, 0.72);
+    const p1 = new THREE.PlaneGeometry(0.98, 0.78);
+    const p2 = new THREE.PlaneGeometry(0.98, 0.78);
     p2.rotateY(Math.PI * 0.5);
     const geo = this.mergeBufferGeometries([p1, p2]);
     const mat = new THREE.MeshBasicMaterial({
       map: this.createSprayTexture(),
-      color: 0xb6c8de,
+      color: 0x94a2b3,
       transparent: true,
-      opacity: 0.24,
+      opacity: 0.22,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
@@ -965,7 +965,7 @@ export class RainForestEnvironment {
           '#include <worldpos_vertex>',
           `#include <worldpos_vertex>\nvec4 fw4 = modelMatrix * vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\nfw4 = modelMatrix * instanceMatrix * vec4(transformed, 1.0);\nvSnowNormalW = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * objectNormal);\n#else\nvSnowNormalW = normalize(mat3(modelMatrix) * objectNormal);\n#endif\nvSnowHeight = position.y;\n` +
             (enableLeafSss
-              ? `vec3 _fvd = normalize(cameraPosition - fw4.xyz);\nvec3 _sss = vec3(0.0);\nif (uLampCount > 0) {\n  vec3 _tl = uLampPos[0] - fw4.xyz;\n  float _d2 = dot(_tl, _tl) + 32.0;\n  float _bk = pow(clamp(dot(_fvd, -normalize(_tl)), 0.0, 1.0), 2.5);\n  _sss += uLampCol[0] * _bk * (28.0 / _d2) * 0.24;\n}\nif (uHeadlightAmt > 0.05) {\n  vec3 _tc = (uCarPosW + uCarFwdW * 1.6 + vec3(0.0, 0.7, 0.0)) - fw4.xyz;\n  float _cd = length(_tc);\n  if (_cd < 42.0) {\n    vec3 _cdir = _tc / max(0.1, _cd);\n    float _cone = smoothstep(0.55, 0.95, dot(-_cdir, uCarFwdW));\n    float _bh = pow(clamp(dot(_fvd, -_cdir), 0.0, 1.0), 2.2);\n    _sss += vec3(0.75, 0.88, 0.72) * _bh * _cone * (1.0 - _cd / 42.0) * 0.16 * uHeadlightAmt;\n  }\n}\nvFoliageSss = _sss * (1.0 - smoothstep(32.0, 92.0, length(cameraPosition - fw4.xyz)));\n`
+              ? `vec3 _fvd = normalize(cameraPosition - fw4.xyz);\nvec3 _sss = vec3(0.0);\nif (uLampCount > 0) {\n  vec3 _tl = uLampPos[0] - fw4.xyz;\n  float _d2 = dot(_tl, _tl) + 32.0;\n  float _bk = pow(clamp(dot(_fvd, -normalize(_tl)), 0.0, 1.0), 2.5);\n  _sss += uLampCol[0] * _bk * (28.0 / _d2) * 0.14;\n}\nif (uHeadlightAmt > 0.05) {\n  vec3 _tc = (uCarPosW + uCarFwdW * 1.6 + vec3(0.0, 0.7, 0.0)) - fw4.xyz;\n  float _cd = length(_tc);\n  if (_cd < 42.0) {\n    vec3 _cdir = _tc / max(0.1, _cd);\n    float _cone = smoothstep(0.55, 0.95, dot(-_cdir, uCarFwdW));\n    float _bh = pow(clamp(dot(_fvd, -_cdir), 0.0, 1.0), 2.2);\n    _sss += vec3(0.75, 0.88, 0.72) * _bh * _cone * (1.0 - _cd / 42.0) * 0.11 * uHeadlightAmt;\n  }\n}\nvFoliageSss = _sss * (1.0 - smoothstep(32.0, 92.0, length(cameraPosition - fw4.xyz)));\n`
               : '')
         );
       let frag =
@@ -1212,24 +1212,30 @@ export class RainForestEnvironment {
         float shadowWave = 0.5 + 0.5 * sin(aheadDist * 0.25 - uShadowSweepPhase * 0.165);
         float shadowDip = mix(1.0, 0.68 + 0.32 * shadowWave, sweepMask * 0.65);
 
-        // 3. Physically-grounded puddle reflection showing real forest silhouettes, sky, edges & lamps!
+        // 3. Crisp physically-grounded wet-asphalt & puddle reflection (trees, sky, edges, lamps!)
         vec3 reflCol = vec3(0.0);
         if (pMaskE > 0.02) {
           vec2 reflUv = vReflCoord.xy / max(0.001, vReflCoord.w);
-          reflUv += vec2(rip * 0.0028 + (normal.x * 0.008), rip * 0.0018 + (normal.y * 0.005));
+          reflUv += vec2(rip * 0.0032 + (normal.x * 0.007), rip * 0.0020 + (normal.y * 0.0045));
           if (reflUv.x >= 0.0 && reflUv.x <= 1.0 && reflUv.y >= 0.0 && reflUv.y <= 1.0) {
             vec3 r0 = texture2D(uReflectionMap, reflUv).rgb;
-            vec3 r1 = texture2D(uReflectionMap, clamp(reflUv + vec2(0.0, 0.0055), 0.0, 1.0)).rgb;
-            vec3 r2 = texture2D(uReflectionMap, clamp(reflUv - vec2(0.0, 0.0055), 0.0, 1.0)).rgb;
-            vec3 rRaw = (r0 * 0.58 + (r1 + r2) * 0.21);
-            // Keep real dark forest/tree canopies, twilight sky & road edges intact — only gently cap HDR glare!
-            reflCol = min(rRaw * vec3(0.92, 0.96, 1.02), vec3(1.15));
+            vec3 r1 = texture2D(uReflectionMap, clamp(reflUv + vec2(0.0, 0.0045), 0.0, 1.0)).rgb;
+            vec3 r2 = texture2D(uReflectionMap, clamp(reflUv - vec2(0.0, 0.0045), 0.0, 1.0)).rgb;
+            vec3 rRaw = (r0 * 0.62 + (r1 + r2) * 0.19);
+            reflCol = min(rRaw * vec3(0.96, 1.0, 1.06), vec3(1.42));
           }
-          reflCol += vec3(0.18, 0.23, 0.30) * rip * 0.15;
+          reflCol += vec3(0.24, 0.30, 0.38) * rip * 0.20;
         }
-        float reflWeight = pMaskE * fresnel * min(0.76, uReflectionStrength * 1.55);
-        float distFade = 1.0 - smoothstep(55.0, 185.0, length(vViewPosition));
-        totalEmissiveRadiance += (areaLight * shadowDip + puddleSpec + reflCol * reflWeight) * distFade;
+        // Subtle wet aggregate micro-sparkle catching headlights along damp tarmac!
+        float wetGrain = vNoise(vWorldPosP.xz * 18.0);
+        float glint = smoothstep(0.84, 0.99, wetGrain) * wetActE * (1.0 - pMaskE) * 0.09 * uHeadlightAmt;
+        vec3 relG = vWorldPosP - uCarPosW;
+        float gFwd = dot(relG.xz, uCarFwdW.xz);
+        float gSide = abs(dot(relG.xz, vec2(-uCarFwdW.z, uCarFwdW.x)));
+        float gCone = smoothstep(2.0, 7.0, gFwd) * (1.0 - smoothstep(14.0, 44.0, gFwd)) * (1.0 - smoothstep(1.2, 4.8, gSide));
+        float reflWeight = pMaskE * fresnel * min(0.84, uReflectionStrength * 1.65);
+        float distFade = 1.0 - smoothstep(65.0, 200.0, length(vViewPosition));
+        totalEmissiveRadiance += (areaLight * shadowDip + puddleSpec + reflCol * reflWeight + vec3(0.88, 0.92, 0.98) * glint * gCone) * distFade;
         `
       );
     };
@@ -1532,16 +1538,21 @@ export class RainForestEnvironment {
         uniform float uTime, uRainFall, uHeadlightAmt;
         uniform vec3 uRainAdvect, uCarPos, uCarFwd, uCarVel, uWarmPos, uCoolPos;
         varying vec2 vUv;
-        varying float vDistFade, vHeadScatter, vWarmScatter, vCoolScatter, vSpeedStretch;
+        varying float vDistFade, vHeadScatter, vWarmScatter, vCoolScatter, vSpeedStretch, vLayerNear;
         void main() {
           vUv = uv;
-          float fallDist = uRainFall * aSeed.w;
-          vec3 box = vec3(40.0, 18.0, 48.0);
-          vec3 local = aSeed.xyz - vec3(uRainAdvect.x + fallDist * 0.08, fallDist, uRainAdvect.z);
+          float layer = fract(aSeed.w * 7.31);
+          vLayerNear = smoothstep(0.45, 0.92, layer);
+          float fallSpd = aSeed.w * mix(0.78, 1.25, vLayerNear);
+          float fallDist = uRainFall * fallSpd;
+          vec3 box = mix(vec3(54.0, 22.0, 68.0), vec3(28.0, 14.0, 36.0), vLayerNear);
+          // Dynamic crosswind shear gusting slightly across road
+          float windX = sin(uTime * 0.45) * 2.4 + 1.8;
+          vec3 local = aSeed.xyz - vec3(uRainAdvect.x + fallDist * (0.10 + windX * 0.03), fallDist, uRainAdvect.z);
           vec3 wrapped = mod(local + box * 0.5, box) - box * 0.5;
-          vec3 worldBase = uCarPos + uCarFwd * 15.0 + vec3(wrapped.x, wrapped.y + 7.5, wrapped.z);
+          vec3 worldBase = uCarPos + uCarFwd * mix(22.0, 9.0, vLayerNear) + vec3(wrapped.x, wrapped.y + 6.5, wrapped.z);
 
-          vec3 rainWorldVel = vec3(-1.2, -16.5 * aSeed.w, -0.4);
+          vec3 rainWorldVel = vec3(-windX, -17.5 * fallSpd, -0.6);
           vec3 relVel = rainWorldVel - uCarVel;
           float relSpd = length(relVel);
           vec3 fallDir = relVel / max(0.001, relSpd);
@@ -1550,38 +1561,36 @@ export class RainForestEnvironment {
           float sLen = length(sideAxis);
           sideAxis = sLen > 0.001 ? sideAxis / sLen : vec3(1.0, 0.0, 0.0);
 
-          float streakLen = 0.28 + min(1.55, relSpd * 0.032);
-          float streakW = mix(0.011, 0.0075, min(1.0, length(uCarVel) / 38.0));
+          float streakLen = mix(0.42, 0.30, vLayerNear) + min(2.1, relSpd * mix(0.042, 0.030, vLayerNear));
+          float streakW = mix(0.015, 0.009, vLayerNear) * mix(1.0, 0.78, min(1.0, length(uCarVel) / 40.0));
           vSpeedStretch = clamp(length(uCarVel) / 35.0, 0.0, 1.0);
           vec3 wp = worldBase + sideAxis * ((uv.x - 0.5) * streakW) + fallDir * ((uv.y - 0.5) * streakLen);
 
           float camDist = length(wp - cameraPosition);
-          vDistFade = smoothstep(2.0, 4.8, camDist) * (1.0 - smoothstep(22.0, 42.0, camDist));
+          vDistFade = smoothstep(1.6, 4.0, camDist) * (1.0 - smoothstep(26.0, 56.0, camDist));
           vec3 fromCar = wp - (uCarPos + vec3(0.0, 0.68, 0.0));
           float fcLen = max(0.001, length(fromCar));
-          // Headlight cone scatter strictly respects whether headlights / high beams are ON!
-          float inBeam = smoothstep(0.70, 0.94, dot(fromCar / fcLen, uCarFwd)) * (1.0 - smoothstep(6.0, 40.0, fcLen)) * smoothstep(2.5, -0.5, wp.y - (uCarPos.y + 3.2));
+          float inBeam = smoothstep(0.66, 0.94, dot(fromCar / fcLen, uCarFwd)) * (1.0 - smoothstep(7.0, 48.0, fcLen)) * smoothstep(3.2, -0.5, wp.y - (uCarPos.y + 3.5));
           vHeadScatter = inBeam * uHeadlightAmt;
-          vWarmScatter = 1.0 - smoothstep(1.2, 13.0, length(wp - uWarmPos));
-          vCoolScatter = 1.0 - smoothstep(1.2, 13.0, length(wp - uCoolPos));
+          vWarmScatter = 1.0 - smoothstep(1.2, 16.0, length(wp - uWarmPos));
+          vCoolScatter = 1.0 - smoothstep(1.2, 16.0, length(wp - uCoolPos));
           gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
         }
       `,
       fragmentShader: /* glsl */ `
         varying vec2 vUv;
-        varying float vDistFade, vHeadScatter, vWarmScatter, vCoolScatter, vSpeedStretch;
+        varying float vDistFade, vHeadScatter, vWarmScatter, vCoolScatter, vSpeedStretch, vLayerNear;
         void main() {
           float shape = (1.0 - smoothstep(0.0, 0.5, abs(vUv.x - 0.5))) * smoothstep(0.0, 0.72, vUv.y) * smoothstep(1.0, 0.88, vUv.y);
-          float lit = vHeadScatter * 0.90 + (vWarmScatter + vCoolScatter) * 0.55;
-          // Sparse subdued slate streaks in ambient dark — clearly catch headlight beams & lamp pools!
-          vec3 baseCol = vec3(0.26, 0.34, 0.46);
-          vec3 glintCol = vec3(0.95, 0.93, 0.86) * vHeadScatter * 0.72
-                        + vec3(0.96, 0.68, 0.34) * vWarmScatter * 0.48
-                        + vec3(0.76, 0.88, 1.0) * vCoolScatter * 0.42;
+          float lit = vHeadScatter * 1.15 + (vWarmScatter + vCoolScatter) * 0.70;
+          vec3 baseCol = vec3(0.30, 0.40, 0.54);
+          vec3 glintCol = vec3(0.98, 0.95, 0.88) * vHeadScatter * 0.88
+                        + vec3(1.00, 0.72, 0.36) * vWarmScatter * 0.58
+                        + vec3(0.80, 0.90, 1.00) * vCoolScatter * 0.50;
           vec3 col = baseCol + glintCol;
-          float a = shape * vDistFade * (0.055 + lit * 0.28) * (1.0 - vSpeedStretch * 0.10);
-          if (a < 0.014) discard;
-          gl_FragColor = vec4(col, clamp(a, 0.0, 0.42));
+          float a = shape * vDistFade * mix(0.045, 0.085, vLayerNear) * (1.0 + lit * 4.4);
+          if (a < 0.015) discard;
+          gl_FragColor = vec4(col, clamp(a, 0.0, 0.52));
         }
       `,
     });
@@ -1619,37 +1628,54 @@ export class RainForestEnvironment {
       uniforms: this.precipUniforms,
       transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
       vertexShader: /* glsl */ `
-        attribute vec4 aSeed; uniform float uTime; uniform vec3 uCarPos, uCarFwd, uWarmPos, uCoolPos;
-        varying vec2 vUv; varying float vDistFade, vHeadScatter, vWarmScatter;
+        attribute vec4 aSeed; uniform float uTime, uHeadlightAmt; uniform vec3 uCarPos, uCarFwd, uCarVel, uWarmPos, uCoolPos;
+        varying vec2 vUv; varying float vDistFade, vHeadScatter, vWarmScatter, vCoolScatter, vSpin, vFlakeKind;
         void main() {
           vUv = uv;
-          float t = uTime * (2.6 * aSeed.w);
-          float sx = mod(aSeed.x + sin(t * 0.8 + aSeed.z) * 1.4 - t * 0.35 + 22.0, 44.0) - 22.0;
-          float sy = mod(aSeed.y - t * 0.85, 18.0) - 1.0;
-          float sz = mod(aSeed.z + cos(t * 0.6 + aSeed.x) * 1.2 + 26.0, 52.0) - 26.0;
+          vFlakeKind = fract(aSeed.w * 19.7);
+          float t = uTime * (1.45 * aSeed.w);
+          float flutterX = sin(t * 1.1 + aSeed.z * 0.7) * 1.8 + cos(t * 0.45 + aSeed.y) * 0.9;
+          float flutterZ = cos(t * 0.9 + aSeed.x * 0.6) * 1.5;
+          float windDrift = t * 1.35;
+          float sx = mod(aSeed.x + flutterX - windDrift + 24.0, 48.0) - 24.0;
+          float sy = mod(aSeed.y - t * 1.05, 19.0) - 0.8;
+          float sz = mod(aSeed.z + flutterZ + uCarVel.z * 0.12 + 28.0, 56.0) - 28.0;
           vec3 worldBase = uCarPos + uCarFwd * 15.0 + vec3(sx, sy, sz);
           vec3 toCam = normalize(cameraPosition - worldBase);
           vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), toCam));
           vec3 up = normalize(cross(toCam, right));
-          float szF = 0.042 + fract(aSeed.w * 13.7) * 0.055;
-          vec3 wp = worldBase + right * ((uv.x - 0.5) * szF) + up * ((uv.y - 0.5) * szF);
+          float szF = 0.055 + vFlakeKind * 0.095;
+          vSpin = t * (0.8 + vFlakeKind * 1.8) + aSeed.x * 5.0;
+          vec2 cUv = uv - 0.5;
+          vec2 rUv = vec2(cUv.x * cos(vSpin) - cUv.y * sin(vSpin), cUv.x * sin(vSpin) + cUv.y * cos(vSpin));
+          vec3 wp = worldBase + right * (rUv.x * szF * 2.0) + up * (rUv.y * szF * 2.0);
           float camDist = length(wp - cameraPosition);
-          vDistFade = smoothstep(1.8, 4.2, camDist) * (1.0 - smoothstep(22.0, 46.0, camDist));
+          vDistFade = smoothstep(1.6, 4.2, camDist) * (1.0 - smoothstep(24.0, 52.0, camDist));
           vec3 fromCar = wp - (uCarPos + vec3(0.0, 0.7, 0.0));
-          vHeadScatter = smoothstep(0.55, 0.94, dot(normalize(fromCar + 0.0001), uCarFwd)) * (1.0 - smoothstep(6.0, 38.0, length(fromCar)));
-          vWarmScatter = 1.0 - smoothstep(2.0, 15.0, length(wp - uWarmPos));
+          float fcLen = max(0.01, length(fromCar));
+          vHeadScatter = smoothstep(0.55, 0.94, dot(fromCar / fcLen, uCarFwd)) * (1.0 - smoothstep(6.0, 44.0, fcLen)) * uHeadlightAmt;
+          vWarmScatter = 1.0 - smoothstep(2.0, 17.0, length(wp - uWarmPos));
+          vCoolScatter = 1.0 - smoothstep(2.0, 17.0, length(wp - uCoolPos));
           gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
         }
       `,
       fragmentShader: /* glsl */ `
-        varying vec2 vUv; varying float vDistFade, vHeadScatter, vWarmScatter;
+        varying vec2 vUv; varying float vDistFade, vHeadScatter, vWarmScatter, vCoolScatter, vSpin, vFlakeKind;
         void main() {
-          float r = length(vUv - 0.5) * 2.0;
-          float bokeh = smoothstep(1.0, 0.18, r);
-          vec3 col = vec3(0.76, 0.84, 0.95) * (0.34 + vHeadScatter * 0.58) + vec3(1.0, 0.74, 0.38) * vWarmScatter * 0.45;
-          float a = bokeh * vDistFade * (0.28 + vHeadScatter * 0.48 + vWarmScatter * 0.25);
-          if (a < 0.01) discard;
-          gl_FragColor = vec4(col, clamp(a, 0.0, 0.65));
+          vec2 p = (vUv - 0.5) * 2.0;
+          float r = length(p);
+          if (r > 1.0) discard;
+          // Distinct 6-point crystalline star flake for larger close flakes, soft fluffy core for distant flakes!
+          float ang = atan(p.y, p.x);
+          float star = 0.72 + 0.28 * pow(abs(cos(ang * 3.0)), 4.0);
+          float mask = vFlakeKind > 0.45
+            ? smoothstep(star, 0.14, r) * (0.65 + 0.35 * smoothstep(0.35, 0.0, r))
+            : smoothstep(1.0, 0.20, r);
+          vec3 col = vec3(0.82, 0.89, 0.98) * (0.38 + vHeadScatter * 0.72 + vCoolScatter * 0.42)
+                   + vec3(1.00, 0.76, 0.44) * vWarmScatter * 0.55;
+          float a = mask * vDistFade * (0.32 + vHeadScatter * 0.52 + (vWarmScatter + vCoolScatter) * 0.26);
+          if (a < 0.015) discard;
+          gl_FragColor = vec4(col, clamp(a, 0.0, 0.78));
         }
       `,
     });
@@ -1731,19 +1757,19 @@ export class RainForestEnvironment {
     }
 
     if (mode === 'rain') {
-      this.worldUniforms.uReflectionStrength.value = 0.44;
+      this.worldUniforms.uReflectionStrength.value = 0.54;
       this.worldUniforms.uSnowAmount.value = 0.0;
-      this.warmConeMat.uniforms.uOpacity.value = 0.068;
-      this.coolConeMat.uniforms.uOpacity.value = 0.052;
-      this.skyUniforms.uHorizonCol.value.setHex(0x0b1523);
-      this.skyUniforms.uZenithCol.value.setHex(0x050a12);
+      this.warmConeMat.uniforms.uOpacity.value = 0.078;
+      this.coolConeMat.uniforms.uOpacity.value = 0.062;
+      this.skyUniforms.uHorizonCol.value.setHex(0x132236);
+      this.skyUniforms.uZenithCol.value.setHex(0x070f1b);
       this.skyUniforms.uStarStrength.value = 0.0;
-      this.skyUniforms.uMoonStrength.value = 0.26;
-      this.hemiLight.color.setHex(0x46668d);
-      this.hemiLight.groundColor.setHex(0x0b1016);
-      this.hemiLight.intensity = 0.33;
-      this.moonLight.color.setHex(0xc2dcf8);
-      this.moonLight.intensity = 1.56;
+      this.skyUniforms.uMoonStrength.value = 0.32;
+      this.hemiLight.color.setHex(0x486a92);
+      this.hemiLight.groundColor.setHex(0x101822);
+      this.hemiLight.intensity = 0.38;
+      this.moonLight.color.setHex(0xb5d0f2);
+      this.moonLight.intensity = 1.38;
     } else if (mode === 'foggy') {
       this.worldUniforms.uReflectionStrength.value = 0.16;
       this.worldUniforms.uSnowAmount.value = 0.0;
@@ -1823,7 +1849,7 @@ export class RainForestEnvironment {
       this.lampShadowLight.shadow.map = null;
     }
     this.activeRainCount = Math.max(400, Math.min(this.maxRainCount, Math.round(rainCount)));
-    this.activeSprayMax = rainCount <= 1200 ? 16 : rainCount <= 2400 ? 32 : 48;
+    this.activeSprayMax = rainCount <= 1200 ? 24 : rainCount <= 2400 ? 44 : 64;
     if (this.rainMesh?.geometry) {
       this.rainMesh.geometry.setDrawRange(0, this.activeRainCount * 6);
     }
@@ -2703,24 +2729,31 @@ export class RainForestEnvironment {
     inPuddle: boolean
   ): void {
     const wetActive = this.weather === 'rain' || inPuddle;
+    const snowActive = this.weather === 'snow';
     const fwdX = -Math.sin(carHeading), fwdZ = -Math.cos(carHeading);
     const rgtX = Math.cos(carHeading), rgtZ = -Math.sin(carHeading);
-    const rate = wetActive && speedMs > 4.5 ? (inPuddle ? 40 : 18) * Math.min(1.6, speedMs / 16) : 0;
+    const rate = (wetActive || snowActive) && speedMs > 3.2
+      ? (inPuddle ? 56 : wetActive ? 34 : 30) * Math.min(1.9, speedMs / 13)
+      : 0;
     this.sprayEmitAcc += dt * rate;
+    const spMat = this.sprayIM.material as THREE.MeshBasicMaterial;
+    spMat.color.setHex(snowActive ? 0xd2dce8 : 0x94a2b3);
+    spMat.opacity = snowActive ? 0.30 : (inPuddle ? 0.28 : 0.22);
+
     while (this.sprayEmitAcc >= 1.0 && this.activeSprayMax > 0) {
       this.sprayEmitAcc -= 1.0;
       const i = this.sprayHead;
       this.sprayHead = (this.sprayHead + 1) % this.activeSprayMax;
-      const side = Math.random() < 0.5 ? -0.86 : 0.86;
-      this.sprayPos[i * 3] = carX + rgtX * side - fwdX * 1.48 + (Math.random() - 0.5) * 0.25;
-      this.sprayPos[i * 3 + 1] = carY + 0.16 + Math.random() * 0.14;
-      this.sprayPos[i * 3 + 2] = carZ + rgtZ * side - fwdZ * 1.48 + (Math.random() - 0.5) * 0.25;
-      const back = 1.6 + speedMs * 0.14 + Math.random() * 1.2;
-      this.sprayVel[i * 3] = -fwdX * back + rgtX * (side * (0.28 + Math.random() * 0.35));
-      this.sprayVel[i * 3 + 1] = (inPuddle ? 0.85 : 0.38) + Math.random() * 0.35;
-      this.sprayVel[i * 3 + 2] = -fwdZ * back + rgtZ * (side * (0.28 + Math.random() * 0.35));
-      this.sprayLife[i] = 0.32 + Math.random() * (inPuddle ? 0.30 : 0.20);
-      this.sprayScale[i] = (inPuddle ? 0.72 : 0.42) + Math.random() * 0.34;
+      const side = Math.random() < 0.5 ? -0.88 : 0.88;
+      this.sprayPos[i * 3] = carX + rgtX * side - fwdX * 1.96 + (Math.random() - 0.5) * 0.24;
+      this.sprayPos[i * 3 + 1] = carY + 0.16 + Math.random() * 0.16;
+      this.sprayPos[i * 3 + 2] = carZ + rgtZ * side - fwdZ * 1.96 + (Math.random() - 0.5) * 0.24;
+      const back = 2.6 + speedMs * 0.22 + Math.random() * 1.8;
+      this.sprayVel[i * 3] = -fwdX * back + rgtX * (side * (0.40 + Math.random() * 0.45));
+      this.sprayVel[i * 3 + 1] = (inPuddle ? 1.25 : snowActive ? 0.88 : 0.65) + Math.random() * 0.55;
+      this.sprayVel[i * 3 + 2] = -fwdZ * back + rgtZ * (side * (0.40 + Math.random() * 0.45));
+      this.sprayLife[i] = 0.34 + Math.random() * (inPuddle ? 0.36 : 0.24);
+      this.sprayScale[i] = (inPuddle ? 0.72 : snowActive ? 0.64 : 0.52) + Math.random() * 0.30;
     }
 
     let dirty = false;

@@ -1,10 +1,11 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
-import type { BlinkerMode, CarDiagnostics, PaintFinish, TuningConfig, WeatherMode } from '../types';
+import type { BlinkerMode, CarDiagnostics, CarId, PaintFinish, RimStyleId, TuningConfig, WeatherMode } from '../types';
 import { DEFAULT_TUNING } from '../types';
 import { createCorvetteEmblemTexture, createLeatherPbr, createPlasticGrainPbr } from '../world/textures';
 import type { PhysicsState } from './physics';
+import { buildDetailedCaliper, buildRimAssemblyAsync, createBrakeRotorTexture, releaseGrab3dRimCache } from './rimsAndBrakes';
 
 export const CORVETTE_CONFIG = {
   modelPath: './models/corvette.glb',
@@ -32,10 +33,38 @@ interface WheelRig {
   baseY: number;
   baseZ: number;
   maxComp: number;
+  targetW: number;
+  beadR: number;
+  rotorXShift: number;
   steerPivot: THREE.Group;
   camberPivot: THREE.Group;
   spinPivot: THREE.Group;
+  rimGroup: THREE.Group | null;
+  caliperGroup: THREE.Group | null;
 }
+
+const RALLY_HATCH_MOUNTS: WheelMount[] = [
+  { id: 'fl', isFront: true, isLeft: true, x: -0.76, y: 0.332, z: -1.283, radius: 0.332, width: 0.235 },
+  { id: 'fr', isFront: true, isLeft: false, x: 0.76, y: 0.332, z: -1.283, radius: 0.332, width: 0.235 },
+  { id: 'rl', isFront: false, isLeft: true, x: -0.76, y: 0.332, z: 1.237, radius: 0.332, width: 0.235 },
+  { id: 'rr', isFront: false, isLeft: false, x: 0.76, y: 0.332, z: 1.237, radius: 0.332, width: 0.235 },
+];
+
+// Scaled 100x from Sketchfab cm export & rotated Y=PI so front +Z -> -Z
+const AUDI_A3_MOUNTS: WheelMount[] = [
+  { id: 'fl', isFront: true, isLeft: true, x: -0.847, y: 0.319, z: -1.314, radius: 0.319, width: 0.225 },
+  { id: 'fr', isFront: true, isLeft: false, x: 0.847, y: 0.319, z: -1.314, radius: 0.319, width: 0.225 },
+  { id: 'rl', isFront: false, isLeft: true, x: -0.849, y: 0.319, z: 1.335, radius: 0.319, width: 0.225 },
+  { id: 'rr', isFront: false, isLeft: false, x: 0.848, y: 0.319, z: 1.335, radius: 0.319, width: 0.225 },
+];
+
+// Seated y + 0.201 & rotated Y=PI so front +Z -> -Z
+const CAMARO_Z28_MOUNTS: WheelMount[] = [
+  { id: 'fl', isFront: true, isLeft: true, x: -0.763, y: 0.332, z: -1.412, radius: 0.332, width: 0.225 },
+  { id: 'fr', isFront: true, isLeft: false, x: 0.763, y: 0.332, z: -1.412, radius: 0.332, width: 0.225 },
+  { id: 'rl', isFront: false, isLeft: true, x: -0.771, y: 0.332, z: 1.331, radius: 0.332, width: 0.225 },
+  { id: 'rr', isFront: false, isLeft: false, x: 0.771, y: 0.332, z: 1.331, radius: 0.332, width: 0.225 },
+];
 
 interface FinishParams {
   metalness: number;
@@ -172,181 +201,6 @@ function createRainBeadNormalMap(): THREE.DataTexture {
   return tex;
 }
 
-function createBrakeRotorTexture(): THREE.CanvasTexture {
-  const s = 256;
-  const c = document.createElement('canvas');
-  c.width = s; c.height = s;
-  const ctx = c.getContext('2d')!;
-  const cx = s * 0.5, cy = s * 0.5;
-  ctx.fillStyle = '#4e5560';
-  ctx.fillRect(0, 0, s, s);
-  // Radial lathe-turned brushed steel scoring rings
-  for (let r = 36; r < 126; r += 1.6) {
-    const shade = 104 + Math.round(Math.sin(r * 1.9) * 14);
-    ctx.strokeStyle = `rgb(${shade},${shade + 4},${shade + 9})`;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-  // Dark anodized aluminum rotor hat center
-  ctx.fillStyle = '#1b1f26';
-  ctx.beginPath();
-  ctx.arc(cx, cy, 48, 0, Math.PI * 2);
-  ctx.fill();
-  // Cross-drilled cooling holes + machined radial slots
-  ctx.fillStyle = '#101318';
-  for (let i = 0; i < 12; i++) {
-    const a = (i / 12) * Math.PI * 2;
-    for (const rr of [66, 86, 106]) {
-      const hx = cx + Math.cos(a + rr * 0.008) * rr;
-      const hy = cy + Math.sin(a + rr * 0.008) * rr;
-      ctx.beginPath();
-      ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    if (i % 2 === 0) {
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(a + 0.14);
-      ctx.fillRect(62, -1.6, 52, 3.2);
-      ctx.restore();
-    }
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
-  return tex;
-}
-
-/**
- * Builds a high-detail forged split-5 Y-spoke motorsport alloy rim completely independent of the tire rubber:
- * stepped barrel/lip, 10 concave beveled spokes, center hub flange, 5 recessed lug pockets + chrome hex nuts,
- * brushed center cap with subtle ring, and valve stem. Outward face is +X (matching wheel.glb convention!).
- */
-function buildForgedRimAssembly(
-  beadR: number,
-  width: number,
-  rimMat: THREE.MeshPhysicalMaterial,
-  lugMat: THREE.MeshStandardMaterial,
-  capAccentMat: THREE.MeshStandardMaterial
-): THREE.Group {
-  const g = new THREE.Group();
-  const halfW = width * 0.5;
-  const lipOutX = halfW * 0.84;
-  const barrelInX = -halfW * 0.82;
-  const faceX = halfW * 0.72;
-  const hubX = halfW * 0.34;
-  const innerClearR = beadR * 0.855;
-
-  // 1. Stepped outer barrel & chamfered lip via LatheGeometry (revolved around Y, then rotated onto X axis!)
-  const prof: THREE.Vector2[] = [
-    new THREE.Vector2(innerClearR, barrelInX),
-    new THREE.Vector2(beadR * 1.00, barrelInX),
-    new THREE.Vector2(beadR * 1.00, barrelInX + 0.018),
-    new THREE.Vector2(beadR * 0.94, barrelInX + 0.032),
-    new THREE.Vector2(beadR * 0.92, lipOutX - 0.044),
-    new THREE.Vector2(beadR * 0.96, lipOutX - 0.022),
-    new THREE.Vector2(beadR * 1.005, lipOutX - 0.008),
-    new THREE.Vector2(beadR * 1.005, lipOutX + 0.004),
-    new THREE.Vector2(beadR * 0.945, lipOutX + 0.004),
-    new THREE.Vector2(innerClearR + 0.010, lipOutX - 0.024),
-    new THREE.Vector2(innerClearR, barrelInX + 0.030),
-    new THREE.Vector2(innerClearR, barrelInX),
-  ];
-  const barrelGeo = new THREE.LatheGeometry(prof, 40);
-  barrelGeo.rotateZ(-Math.PI / 2); // Lathe Y axis -> +X outward wheel axis!
-  const barrel = new THREE.Mesh(barrelGeo, rimMat);
-  barrel.receiveShadow = true;
-  g.add(barrel);
-
-  // 2. Sculpted concave split-5 Y-spokes (10 tapered beveled spokes fanning from hub collar to lip step)
-  // Built directly along +Y radial axis (thickness along X, width along Z) so group.rotation.x places them cleanly 360°!
-  const sLen = innerClearR - 0.044;
-  const spShape = new THREE.Shape();
-  spShape.moveTo(-0.014, 0);
-  spShape.lineTo(0.014, 0);
-  spShape.lineTo(0.010, sLen);
-  spShape.lineTo(0.0, sLen + 0.014);
-  spShape.lineTo(-0.010, sLen);
-  spShape.closePath();
-  const spokeGeo = new THREE.ExtrudeGeometry(spShape, {
-    depth: 0.024,
-    bevelEnabled: true,
-    bevelThickness: 0.0035,
-    bevelSize: 0.0025,
-    bevelSegments: 2,
-  });
-  spokeGeo.translate(0, 0, -0.012);
-  spokeGeo.rotateY(Math.PI * 0.5); // thickness onto wheel X axis, width onto Z axis, length along +Y!
-  const dishAng = Math.atan2(faceX - hubX, sLen); // positive tilts +Y tip outward toward +X lip!
-  for (let i = 0; i < 5; i++) {
-    const baseA = (i / 5) * Math.PI * 2;
-    for (const pairOff of [-0.14, 0.14]) {
-      const spPivot = new THREE.Group();
-      spPivot.rotation.x = baseA + pairOff;
-      const m = new THREE.Mesh(spokeGeo, rimMat);
-      m.position.set(hubX + 0.012, 0.048, pairOff * 0.12);
-      m.rotation.z = -dishAng; // R_z(-θ) maps (0, +1, 0) -> (+sin θ, +cos θ, 0) = outward toward +X lip!
-      m.rotation.x = pairOff * 0.72; // split-V fan outward from hub pair!
-      m.castShadow = false;
-      m.receiveShadow = true;
-      spPivot.add(m);
-      g.add(spPivot);
-    }
-  }
-
-  // 3. Forged center hub cylinder + chamfered collar ring
-  const hubGeo = new THREE.CylinderGeometry(0.088, 0.096, 0.068, 28);
-  hubGeo.rotateZ(-Math.PI / 2);
-  const hub = new THREE.Mesh(hubGeo, rimMat);
-  hub.position.set(hubX - 0.004, 0, 0);
-  hub.receiveShadow = true;
-  g.add(hub);
-
-  const collarGeo = new THREE.TorusGeometry(0.084, 0.006, 8, 28);
-  collarGeo.rotateY(Math.PI / 2);
-  const collar = new THREE.Mesh(collarGeo, rimMat);
-  collar.position.set(hubX + 0.028, 0, 0);
-  g.add(collar);
-
-  // 4. Five recessed chrome hexagonal lug nuts on 5×120.65mm C7 bolt circle!
-  const lugGeo = new THREE.CylinderGeometry(0.0105, 0.0105, 0.022, 6);
-  lugGeo.rotateZ(-Math.PI / 2);
-  const pocketGeo = new THREE.CylinderGeometry(0.016, 0.016, 0.008, 12);
-  pocketGeo.rotateZ(-Math.PI / 2);
-  const boltCircleR = 0.0603;
-  for (let i = 0; i < 5; i++) {
-    const a = (i / 5) * Math.PI * 2 + Math.PI / 5;
-    const py = Math.sin(a) * boltCircleR;
-    const pz = Math.cos(a) * boltCircleR;
-    const pocket = new THREE.Mesh(pocketGeo, capAccentMat);
-    pocket.position.set(hubX + 0.027, py, pz);
-    const lug = new THREE.Mesh(lugGeo, lugMat);
-    lug.position.set(hubX + 0.032, py, pz);
-    g.add(pocket, lug);
-  }
-
-  // 5. Center cap + subtle dark accent ring
-  const capGeo = new THREE.CylinderGeometry(0.030, 0.032, 0.014, 24);
-  capGeo.rotateZ(-Math.PI / 2);
-  const cap = new THREE.Mesh(capGeo, capAccentMat);
-  cap.position.set(hubX + 0.032, 0, 0);
-  const capRingGeo = new THREE.TorusGeometry(0.027, 0.003, 6, 24);
-  capRingGeo.rotateY(Math.PI / 2);
-  const capRing = new THREE.Mesh(capRingGeo, lugMat);
-  capRing.position.set(hubX + 0.038, 0, 0);
-  g.add(cap, capRing);
-
-  // 6. Valve stem nestled inside outer rim channel
-  const valveGeo = new THREE.CylinderGeometry(0.0038, 0.0042, 0.024, 6);
-  const valve = new THREE.Mesh(valveGeo, capAccentMat);
-  valve.position.set(lipOutX - 0.028, -(innerClearR + 0.008), 0);
-  g.add(valve);
-
-  return g;
-}
-
 interface WheelMount {
   id: 'fl' | 'fr' | 'rl' | 'rr';
   isFront: boolean;
@@ -435,9 +289,35 @@ export class SportsCarModel {
   public realMirrorRightGeo: THREE.BufferGeometry | null = null;
 
   private bodyPaintMat: THREE.MeshPhysicalMaterial | null = null;
+  private rallyPaintMat: THREE.MeshPhysicalMaterial | null = null;
+  private audiPaintMats: THREE.MeshPhysicalMaterial[] = [];
+  private camaroPaintMats: THREE.MeshPhysicalMaterial[] = [];
+  private extraEnvMats: THREE.MeshStandardMaterial[] = [];
+  private corvetteWrap: THREE.Group | null = null;
+  private audiWrap: THREE.Group | null = null;
+  private camaroWrap: THREE.Group | null = null;
+  private rallyWrap: THREE.Group | null = null;
+  private activeCarId: CarId = 'corvette';
+  private activeRimStyle: RimStyleId = DEFAULT_TUNING.rimStyle;
+  private corvetteMounts: WheelMount[] = [];
+  private sharedWheelScene: THREE.Group | null = null;
+  private wheelSrcCenter = new THREE.Vector3();
+  private wheelSrcRadius = 0.35;
+  private wheelSrcWidth = 0.299;
+  private wheelSrcInnerR = 0.2685;
+  private sharedRimMat: THREE.MeshPhysicalMaterial | null = null;
+  private sharedLugMat: THREE.MeshStandardMaterial | null = null;
+  private sharedCapAccentMat: THREE.MeshStandardMaterial | null = null;
+  private sharedRotorMat: THREE.MeshStandardMaterial | null = null;
+  private caliperMat: THREE.MeshPhysicalMaterial | null = null;
+  private dynamicCubeTex: THREE.CubeTexture | null = null;
   private rimMaterials: THREE.MeshPhysicalMaterial[] = [];
   private currentTuning: TuningConfig = { ...DEFAULT_TUNING };
   private currentWeather: WeatherMode = 'rain';
+  private snowAccum = 0; // true progressive 0..1 snow buildup & melt!
+  private carInvMatUniform = { value: new THREE.Matrix4() };
+  private rimSwapSeq = 0;
+  private carSwapSeq = 0;
 
   private headlights: THREE.SpotLight[] = [];
   private headlightBeams: THREE.Mesh[] = [];
@@ -534,41 +414,66 @@ export class SportsCarModel {
     this.bodyGroup.add(im);
   }
 
-  private attachCarSnowShader(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial, strength = 0.52): void {
+  private attachCarSnowShader(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial, strength = 0.88): void {
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uCarSnowAmt = this.carSnowUniform;
+      shader.uniforms.uCarInvMat = this.carInvMatUniform;
       shader.vertexShader =
-        `varying vec3 vCarWorldN;\nvarying vec3 vCarWorldP;\n` +
+        `uniform mat4 uCarInvMat;\nvarying vec3 vCarWorldN;\nvarying vec3 vCarLocalP;\n` +
         shader.vertexShader.replace(
           '#include <worldpos_vertex>',
-          `#include <worldpos_vertex>\nvec4 _cwp = modelMatrix * vec4(transformed, 1.0);\nvCarWorldP = _cwp.xyz;\nvCarWorldN = normalize(mat3(modelMatrix) * objectNormal);`
+          `#include <worldpos_vertex>\nvec4 _cwp = modelMatrix * vec4(transformed, 1.0);\nvCarLocalP = (uCarInvMat * _cwp).xyz;\nvCarWorldN = normalize(mat3(modelMatrix) * objectNormal);`
         );
       shader.fragmentShader =
-        `uniform float uCarSnowAmt;\nvarying vec3 vCarWorldN;\nvarying vec3 vCarWorldP;\n` +
+        `uniform float uCarSnowAmt;\nvarying vec3 vCarWorldN;\nvarying vec3 vCarLocalP;\n` +
         `float _csHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }\n` +
         `float _csNoise(vec2 p) { vec2 i = floor(p); vec2 f = fract(p); f = f*f*(3.0-2.0*f); return mix(mix(_csHash(i), _csHash(i+vec2(1.0,0.0)), f.x), mix(_csHash(i+vec2(0.0,1.0)), _csHash(i+vec2(1.0,1.0)), f.x), f.y); }\n` +
         shader.fragmentShader.replace(
           '#include <color_fragment>',
           `#include <color_fragment>
-           if (uCarSnowAmt > 0.01) {
-             // Organic speckled frost/snow dusting strictly on true world-upward panels (hood, roof, deck, ridges)
-             float nMacro = _csNoise(vCarWorldP.xz * 2.8);
-             float nFine = _csNoise(vCarWorldP.xz * 14.5 + 3.1);
-             float frostTex = 0.58 + 0.28 * nMacro + 0.24 * nFine;
-             float up = smoothstep(0.60, 0.96, vCarWorldN.y);
-             float edgeLift = smoothstep(0.32, 0.64, vCarWorldP.y);
-             float sMask = clamp(up * edgeLift * frostTex * uCarSnowAmt * ${strength.toFixed(2)}, 0.0, 0.58);
-             diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.72, 0.80, 0.90), sMask);
+           float _csMask = 0.0;
+           if (uCarSnowAmt > 0.005) {
+             // Car-local coordinates lock snow tightly onto panels (zero texture swimming as car drives!)
+             // Noise fills in progressively as uCarSnowAmt builds 0 -> 1, and melts smoothly when leaving snow.
+             float nMacro = _csNoise(vCarLocalP.xz * 2.6 + vec2(1.3, 0.7));
+             float nFine = _csNoise(vCarLocalP.xz * 15.0 + 4.1);
+             float patchField = nMacro * 0.62 + nFine * 0.38;
+             float threshold = mix(0.95, 0.14, clamp(uCarSnowAmt, 0.0, 1.0));
+             float coverage = smoothstep(threshold - 0.18, threshold + 0.20, patchField + uCarSnowAmt * 0.36);
+             float up = smoothstep(0.56, 0.92, vCarWorldN.y);
+             float extY = smoothstep(0.36, 0.62, vCarLocalP.y);
+             _csMask = clamp(up * extY * coverage * uCarSnowAmt * ${strength.toFixed(2)}, 0.0, 0.86);
+             diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.89, 0.96), _csMask);
            }`
         ).replace(
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
-           if (uCarSnowAmt > 0.01) {
-             float upR = smoothstep(0.60, 0.96, vCarWorldN.y);
-             roughnessFactor = mix(roughnessFactor, 0.88, clamp(upR * uCarSnowAmt * 0.72, 0.0, 0.72));
+           if (_csMask > 0.005) {
+             roughnessFactor = mix(roughnessFactor, 0.94, _csMask);
            }`
+        ).replace(
+          '#include <lights_physical_fragment>',
+          `#include <lights_physical_fragment>
+           #ifdef USE_CLEARCOAT
+             if (_csMask > 0.005) {
+               material.clearcoat *= (1.0 - _csMask * 0.94);
+               material.clearcoatRoughness = mix(material.clearcoatRoughness, 0.96, _csMask);
+             }
+           #endif`
         );
     };
+  }
+
+  public getSnowAccum(): number {
+    return this.snowAccum;
+  }
+
+  public getActiveRimStyle(): RimStyleId {
+    return this.activeRimStyle;
+  }
+
+  public getActiveCarId(): CarId {
+    return this.activeCarId;
   }
 
   private createMicroFlakeNormalMap(): THREE.DataTexture {
@@ -1041,7 +946,7 @@ export class SportsCarModel {
     return new THREE.MeshStandardMaterial({ color: 0x181b20, roughness: 0.80, metalness: 0.06, envMapIntensity: 0.18, side: THREE.DoubleSide });
   }
 
-  public async load(onProgress?: (pct: number) => void): Promise<CarDiagnostics> {
+  public async load(onProgress?: (pct: number) => void, initialCar: CarId = 'corvette'): Promise<CarDiagnostics> {
     const leatherPbr = createLeatherPbr();
     const plasticPbr = createPlasticGrainPbr();
     const loader = new GLTFLoader();
@@ -1170,21 +1075,14 @@ export class SportsCarModel {
         totalVerts += obj.geometry.attributes.position?.count ?? 0;
         totalTris += (obj.geometry.index ? obj.geometry.index.count : obj.geometry.attributes.position?.count ?? 0) / 3;
 
-        // Distinguish real Corvette brake calipers (crimson!) & steel rotors from secondary body paint
-        if (obj.name.startsWith('CAR-_WheelBrake')) {
-          const origMats = Array.isArray(obj.material) ? obj.material : [obj.material];
-          const mapped = origMats.map((om) => {
-            const onm = (om.name || '').toLowerCase();
-            if (onm.includes('secondary')) {
-              return new THREE.MeshPhysicalMaterial({ color: 0x8f1519, metalness: 0.22, roughness: 0.42, clearcoat: 0.45, envMapIntensity: 0.42 });
-            }
-            if (onm.includes('chrome')) {
-              return new THREE.MeshStandardMaterial({ color: 0x767e88, metalness: 0.82, roughness: 0.42, envMapIntensity: 0.45 });
-            }
-            return new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.86, metalness: 0.04, envMapIntensity: 0.14 });
-          });
-          obj.material = Array.isArray(obj.material) ? mapped : mapped[0];
-          return;
+        // Hide old flat baked Corvette calipers (parent node is `CAR-_WheelBrake.*`, child mesh names differ!)
+        let anc: THREE.Object3D | null = obj;
+        while (anc) {
+          if (anc.name.startsWith('CAR-_WheelBrake')) {
+            obj.visible = false;
+            return;
+          }
+          anc = anc.parent;
         }
 
         // High-mount center 3rd brake light (`Tail013` bulb + `Tail014` trunk lens bar)
@@ -1326,10 +1224,12 @@ export class SportsCarModel {
       }
     });
 
+    this.corvetteWrap = carWrap;
+    this.corvetteMounts = mounts;
     this.bodyGroup.add(carWrap);
 
     // Prepare wheel model: KEEP original `wheel.glb` tire rubber intact; replace ONLY the rim/bolts/cap with
-    // a high-detail forged split-5 Y-spoke alloy rim + cross-drilled rotor aligned inside Corvette calipers!
+    // the 1 selected rim style + cross-drilled rotor + sculpted 6-piston racing caliper!
     wheelGltf.scene.updateMatrixWorld(true);
     const tireBox = new THREE.Box3();
     let srcInnerR = 0.2685;
@@ -1356,8 +1256,10 @@ export class SportsCarModel {
     const wSize = new THREE.Vector3();
     wBox.getCenter(wCenter);
     wBox.getSize(wSize);
-    const srcRadius = Math.max(wSize.y, wSize.z) * 0.5 || 0.35;
-    const srcWidth = wSize.x || 0.299;
+    this.wheelSrcCenter.copy(wCenter);
+    this.wheelSrcRadius = Math.max(wSize.y, wSize.z) * 0.5 || 0.35;
+    this.wheelSrcWidth = wSize.x || 0.299;
+    this.wheelSrcInnerR = srcInnerR;
 
     const rimFp = finishToParams(this.currentTuning.rimFinish, true);
     const sharedRimMat = new THREE.MeshPhysicalMaterial({
@@ -1370,18 +1272,27 @@ export class SportsCarModel {
       iridescenceIOR: rimFp.iridescenceIOR,
       envMapIntensity: Math.max(0.78, rimFp.envMapIntensity),
     });
+    this.sharedRimMat = sharedRimMat;
     this.rimMaterials.push(sharedRimMat);
-    const lugMat = new THREE.MeshStandardMaterial({ color: 0xc9d2de, metalness: 0.92, roughness: 0.22, envMapIntensity: 0.72 });
-    const capAccentMat = new THREE.MeshStandardMaterial({ color: 0x161920, metalness: 0.45, roughness: 0.42, envMapIntensity: 0.35 });
-    const rotorMat = new THREE.MeshStandardMaterial({
+    this.sharedLugMat = new THREE.MeshStandardMaterial({ color: 0xc9d2de, metalness: 0.92, roughness: 0.22, envMapIntensity: 0.72 });
+    this.sharedCapAccentMat = new THREE.MeshStandardMaterial({ color: 0x161920, metalness: 0.45, roughness: 0.42, envMapIntensity: 0.35 });
+    this.sharedRotorMat = new THREE.MeshStandardMaterial({
       map: this.rotorTex,
       color: 0xbac2cc,
       metalness: 0.84,
       roughness: 0.36,
       envMapIntensity: 0.52,
     });
+    this.caliperMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(this.currentTuning.caliperColor || '#9c171b'),
+      metalness: 0.34,
+      roughness: 0.32,
+      clearcoat: 0.75,
+      clearcoatRoughness: 0.14,
+      envMapIntensity: 0.55,
+    });
 
-    // Keep tire rubber mesh 100% intact; hide old rim/bolts/cap nodes (replaced by sculpted forged alloy rim!)
+    // Keep tire rubber mesh 100% intact; hide old rim/bolts/cap nodes (replaced by selectable rim style!)
     let tireMatTemplate: THREE.MeshStandardMaterial | null = null;
     wheelGltf.scene.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
@@ -1407,66 +1318,23 @@ export class SportsCarModel {
         }
       }
     });
+    this.sharedWheelScene = wheelGltf.scene;
+    this.activeRimStyle = this.currentTuning.rimStyle || 'forged-split5';
 
-    const wheelInfo: CarDiagnostics['wheelPositions'] = [];
-    for (const mt of mounts) {
-      const fit = WHEEL_FIT[mt.id];
-      const targetX = mt.x + fit.xOffset;
-      const targetR = fit.radius;
-      const targetW = fit.width;
-      const targetY = targetR; // tire contact patch sits EXACTLY on y = 0 at rest!
-
-      const steerPivot = new THREE.Group();
-      steerPivot.position.set(targetX, targetY, mt.z);
-
-      const camberPivot = new THREE.Group();
-      const spinPivot = new THREE.Group();
-      const clone = wheelGltf.scene.clone(true);
-      const wrap = new THREE.Group();
-      clone.position.set(-wCenter.x, -wCenter.y, -wCenter.z);
-      wrap.add(clone);
-      wrap.scale.set(targetW / srcWidth, targetR / srcRadius, targetR / srcRadius);
-      if (mt.isLeft) wrap.rotation.y = Math.PI;
-      spinPivot.add(wrap);
-
-      // Independent sculpted forged split-5 Y-spoke alloy rim sized accurately to tire inner bead!
-      const beadR = srcInnerR * (targetR / srcRadius) + 0.002;
-      const forgedRim = buildForgedRimAssembly(beadR, targetW, sharedRimMat, lugMat, capAccentMat);
-      if (mt.isLeft) forgedRim.rotation.y = Math.PI;
-      spinPivot.add(forgedRim);
-
-      // Cross-drilled & slotted steel brake rotor disc centered cleanly inside the Corvette caliper!
-      const rotorR = mt.isFront ? 0.184 : 0.178;
-      const rotorGeo = new THREE.CylinderGeometry(rotorR, rotorR, 0.028, 36);
-      rotorGeo.rotateZ(Math.PI / 2);
-      const rotor = new THREE.Mesh(rotorGeo, rotorMat);
-      rotor.position.set(fit.rotorXShift, 0, 0);
-      spinPivot.add(rotor);
-
-      camberPivot.add(spinPivot);
-      steerPivot.add(camberPivot);
-      this.root.add(steerPivot);
-      this.wheelRigs.push({
-        id: mt.id,
-        isFront: mt.isFront,
-        isLeft: mt.isLeft,
-        baseX: targetX,
-        baseY: targetY,
-        baseZ: mt.z,
-        maxComp: fit.maxComp,
-        steerPivot,
-        camberPivot,
-        spinPivot,
-      });
-      wheelInfo.push({ name: mt.id.toUpperCase(), x: +targetX.toFixed(4), y: +targetY.toFixed(4), z: mt.z, radius: targetR });
-    }
+    const wheelInfo = await this.rebuildWheelRigsForCar(initialCar);
 
     const globalBox = new THREE.Box3().setFromObject(carWrap);
     const dim = new THREE.Vector3();
     globalBox.getSize(dim);
 
     this.diagnostics = {
-      originalFile: 'corvette.glb + wheel.glb',
+      originalFile: initialCar === 'audi-a3-rally'
+        ? 'audi-a3-rally.glb + wheel.glb'
+        : initialCar === 'camaro-z28'
+          ? 'camaro-z28-70.glb + wheel.glb'
+          : initialCar === 'rally-hatch'
+            ? 'rally-hatch-cc0.glb + wheel.glb'
+            : 'corvette.glb + wheel.glb',
       nodeCount: 119,
       meshCount: 119,
       triangleCount: Math.round(totalTris),
@@ -1476,10 +1344,370 @@ export class SportsCarModel {
       wheelPositions: wheelInfo,
     };
     this.loaded = true;
+    await this.setCar(initialCar);
     this.applyTuning(this.currentTuning);
     this.setWeather(this.currentWeather);
     if (onProgress) onProgress(1.0);
     return this.diagnostics;
+  }
+
+  private clearWheelRigs(): void {
+    for (const rig of this.wheelRigs) {
+      this.root.remove(rig.steerPivot);
+      rig.steerPivot.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && obj.geometry && obj.name === '__disposable_wheel_part__') {
+          obj.geometry.dispose();
+        }
+      });
+    }
+    this.wheelRigs = [];
+  }
+
+  private async rebuildWheelRigsForCar(carId: CarId): Promise<CarDiagnostics['wheelPositions']> {
+    this.clearWheelRigs();
+    if (!this.sharedWheelScene || !this.sharedRimMat || !this.sharedLugMat || !this.sharedCapAccentMat || !this.sharedRotorMat || !this.caliperMat) {
+      return [];
+    }
+    const mounts = carId === 'audi-a3-rally'
+      ? AUDI_A3_MOUNTS
+      : carId === 'camaro-z28'
+        ? CAMARO_Z28_MOUNTS
+        : carId === 'rally-hatch'
+          ? RALLY_HATCH_MOUNTS
+          : this.corvetteMounts;
+    const wheelInfo: CarDiagnostics['wheelPositions'] = [];
+    for (const mt of mounts) {
+      const fit = carId === 'audi-a3-rally'
+        ? { xOffset: 0, radius: 0.319, width: 0.225, rotorXShift: mt.isLeft ? -0.012 : 0.012, maxComp: 0.068 }
+        : carId === 'camaro-z28'
+          ? { xOffset: 0, radius: 0.332, width: 0.225, rotorXShift: mt.isLeft ? -0.014 : 0.014, maxComp: 0.070 }
+          : carId === 'rally-hatch'
+            ? { xOffset: 0, radius: 0.332, width: 0.235, rotorXShift: mt.isLeft ? -0.015 : 0.015, maxComp: 0.088 }
+            : WHEEL_FIT[mt.id];
+      const targetX = mt.x + fit.xOffset;
+      const targetR = fit.radius;
+      const targetW = fit.width;
+      const targetY = targetR;
+
+      const steerPivot = new THREE.Group();
+      steerPivot.position.set(targetX, targetY, mt.z);
+
+      const camberPivot = new THREE.Group();
+      const spinPivot = new THREE.Group();
+      const clone = this.sharedWheelScene.clone(true);
+      const wrap = new THREE.Group();
+      clone.position.set(-this.wheelSrcCenter.x, -this.wheelSrcCenter.y, -this.wheelSrcCenter.z);
+      wrap.add(clone);
+      wrap.scale.set(targetW / this.wheelSrcWidth, targetR / this.wheelSrcRadius, targetR / this.wheelSrcRadius);
+      if (mt.isLeft) wrap.rotation.y = Math.PI;
+      spinPivot.add(wrap);
+
+      const beadR = this.wheelSrcInnerR * (targetR / this.wheelSrcRadius) + 0.002;
+      const rimGroup = await buildRimAssemblyAsync(
+        this.activeRimStyle,
+        beadR,
+        targetW,
+        this.sharedRimMat,
+        this.sharedLugMat,
+        this.sharedCapAccentMat
+      );
+      if (mt.isLeft) rimGroup.rotation.y = Math.PI;
+      spinPivot.add(rimGroup);
+
+      const rotorR = mt.isFront ? 0.184 : 0.176;
+      const rotorGeo = new THREE.CylinderGeometry(rotorR, rotorR, 0.028, 36);
+      rotorGeo.rotateZ(Math.PI / 2);
+      const rotor = new THREE.Mesh(rotorGeo, this.sharedRotorMat);
+      rotor.position.set(fit.rotorXShift, 0, 0);
+      rotor.name = '__disposable_wheel_part__';
+      spinPivot.add(rotor);
+
+      // Detailed unbranded 6-piston monoblock racing caliper mounted rigidly to steerPivot (never spins!)
+      const caliperGroup = buildDetailedCaliper(
+        mt.isFront,
+        mt.isLeft,
+        rotorR,
+        fit.rotorXShift,
+        this.caliperMat,
+        this.sharedLugMat
+      );
+      camberPivot.add(spinPivot);
+      steerPivot.add(camberPivot, caliperGroup);
+      this.root.add(steerPivot);
+      this.wheelRigs.push({
+        id: mt.id,
+        isFront: mt.isFront,
+        isLeft: mt.isLeft,
+        baseX: targetX,
+        baseY: targetY,
+        baseZ: mt.z,
+        maxComp: fit.maxComp,
+        targetW,
+        beadR,
+        rotorXShift: fit.rotorXShift,
+        steerPivot,
+        camberPivot,
+        spinPivot,
+        rimGroup,
+        caliperGroup,
+      });
+      wheelInfo.push({ name: mt.id.toUpperCase(), x: +targetX.toFixed(4), y: +targetY.toFixed(4), z: mt.z, radius: targetR });
+    }
+    return wheelInfo;
+  }
+
+  public async setCar(carId: CarId): Promise<void> {
+    const seq = ++this.carSwapSeq;
+    this.activeCarId = carId;
+    const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
+
+    if (carId === 'audi-a3-rally' && !this.audiWrap) {
+      try {
+        const gltf = await loader.loadAsync('./models/audi-a3-rally.glb');
+        const aw = new THREE.Group();
+        aw.scale.setScalar(100); // Sketchfab export is 0.01x centimeters -> real meters
+        aw.rotation.y = Math.PI; // front +Z -> -Z
+        aw.position.y = 0.0;
+        const hideCornerRe = /Ani_Wheel_Caliper|SK_Brake_101|Ani_Disc_Scale|SK_Tyre_101/i;
+        gltf.scene.traverse((obj) => {
+          const n = obj.name || '';
+          const pn = obj.parent?.name || '';
+          if (hideCornerRe.test(n) || hideCornerRe.test(pn)) {
+            obj.visible = false;
+            return;
+          }
+          if (!(obj instanceof THREE.Mesh)) return;
+          obj.receiveShadow = true;
+          obj.castShadow = false;
+          const orig = (Array.isArray(obj.material) ? obj.material[0] : obj.material) as THREE.MeshStandardMaterial;
+          const mn = (orig?.name || '').toLowerCase();
+          if (mn.includes('glass_in_window') || mn.includes('glass_light')) {
+            const g = new THREE.MeshPhysicalMaterial({
+              color: 0x091018, roughness: 0.06, metalness: 0.08, transparent: true, opacity: mn.includes('light') ? 0.38 : 0.52,
+              clearcoat: 0.85, clearcoatRoughness: 0.04, envMapIntensity: 0.72, envMap: this.dynamicCubeTex, side: THREE.DoubleSide,
+            });
+            obj.material = g;
+            this.extraEnvMats.push(g);
+          } else if (mn.includes('1443010001')) {
+            const p = new THREE.MeshPhysicalMaterial({
+              map: orig.map ?? null,
+              normalMap: orig.normalMap ?? null,
+              roughnessMap: orig.roughnessMap ?? null,
+              metalnessMap: orig.metalnessMap ?? null,
+              color: 0xffffff,
+              metalness: 0.34,
+              roughness: 0.22,
+              clearcoat: 0.90,
+              clearcoatRoughness: 0.09,
+              clearcoatNormalMap: this.beadNormalTex,
+              clearcoatNormalScale: new THREE.Vector2(0.085, 0.085),
+              envMapIntensity: 0.54,
+              envMap: this.dynamicCubeTex,
+              side: THREE.DoubleSide,
+            });
+            this.attachCarSnowShader(p, 0.88);
+            this.audiPaintMats.push(p);
+            this.extraEnvMats.push(p);
+            obj.material = p;
+          } else if (mn.includes('a3mi_light1')) {
+            const lm = new THREE.MeshStandardMaterial({
+              map: orig.map ?? null,
+              emissiveMap: orig.emissiveMap ?? orig.map ?? null,
+              emissive: new THREE.Color(0xfff1dc),
+              emissiveIntensity: 1.45,
+              roughness: 0.14,
+              metalness: 0.25,
+              side: THREE.DoubleSide,
+            });
+            obj.material = lm;
+          } else if (orig) {
+            orig.envMap = this.dynamicCubeTex;
+            orig.envMapIntensity = 0.42;
+            orig.needsUpdate = true;
+            this.extraEnvMats.push(orig);
+          }
+        });
+        aw.add(gltf.scene);
+        this.audiWrap = aw;
+        this.bodyGroup.add(aw);
+      } catch (e) {
+        console.warn('[+4°] Could not load audi-a3-rally.glb, staying on Corvette:', e);
+        this.activeCarId = 'corvette';
+      }
+    }
+
+    if (carId === 'camaro-z28' && !this.camaroWrap) {
+      try {
+        const gltf = await loader.loadAsync('./models/camaro-z28-70.glb');
+        const cw = new THREE.Group();
+        cw.rotation.y = Math.PI; // front +Z -> -Z
+        cw.position.y = 0.201; // seat tires flush on y=0
+        const hideCamaroWheelRe = /_wheel_wheel_tire|caliper(lf|lr|rf|rr)|rotor(lf|lr|rf|rr)/i;
+        gltf.scene.traverse((obj) => {
+          const n = obj.name || '';
+          const pn = obj.parent?.name || '';
+          if (hideCamaroWheelRe.test(n) || hideCamaroWheelRe.test(pn)) {
+            obj.visible = false;
+            return;
+          }
+          if (!(obj instanceof THREE.Mesh)) return;
+          obj.receiveShadow = true;
+          obj.castShadow = false;
+          const orig = (Array.isArray(obj.material) ? obj.material[0] : obj.material) as THREE.MeshStandardMaterial;
+          const mn = (orig?.name || '').toLowerCase();
+          if (mn === 'body' || mn === 'body_2') {
+            const p = new THREE.MeshPhysicalMaterial({
+              map: orig.map ?? null,
+              normalMap: orig.normalMap ?? null,
+              roughnessMap: orig.roughnessMap ?? null,
+              metalnessMap: orig.metalnessMap ?? null,
+              color: orig.map ? new THREE.Color(0xffffff) : orig.color?.clone() ?? new THREE.Color(0x9a1c1c),
+              metalness: 0.52,
+              roughness: 0.20,
+              clearcoat: 0.92,
+              clearcoatRoughness: 0.09,
+              normalScale: orig.normalMap ? new THREE.Vector2(0.4, 0.4) : new THREE.Vector2(0.05, 0.05),
+              clearcoatNormalMap: this.beadNormalTex,
+              clearcoatNormalScale: new THREE.Vector2(0.09, 0.09),
+              envMapIntensity: 0.58,
+              envMap: this.dynamicCubeTex,
+              side: THREE.FrontSide,
+            });
+            this.attachCarSnowShader(p, 0.88);
+            this.camaroPaintMats.push(p);
+            this.extraEnvMats.push(p);
+            obj.material = p;
+          } else if (mn === 'window' || mn === 'black_glass' || mn === 'detail_glass_clear') {
+            const g = new THREE.MeshPhysicalMaterial({
+              color: mn === 'detail_glass_clear' ? 0xdbe6f2 : 0x0b121b,
+              roughness: 0.06,
+              metalness: 0.08,
+              transparent: true,
+              opacity: mn === 'detail_glass_clear' ? 0.34 : 0.56,
+              clearcoat: 0.85,
+              clearcoatRoughness: 0.04,
+              envMapIntensity: 0.72,
+              envMap: this.dynamicCubeTex,
+              side: THREE.DoubleSide,
+            });
+            obj.material = g;
+            this.extraEnvMats.push(g);
+          } else if (mn === 'chrome' || mn === 'chrome_2' || mn === 'mirrorleft') {
+            const ch = new THREE.MeshStandardMaterial({
+              color: 0xdce4ee,
+              metalness: 0.96,
+              roughness: 0.14,
+              envMapIntensity: 0.95,
+              envMap: this.dynamicCubeTex,
+            });
+            obj.material = ch;
+            this.extraEnvMats.push(ch);
+          } else if (orig) {
+            orig.envMap = this.dynamicCubeTex;
+            orig.envMapIntensity = 0.40;
+            orig.needsUpdate = true;
+            this.extraEnvMats.push(orig);
+          }
+        });
+        cw.add(gltf.scene);
+        this.camaroWrap = cw;
+        this.bodyGroup.add(cw);
+      } catch (e) {
+        console.warn('[+4°] Could not load camaro-z28-70.glb, staying on Corvette:', e);
+        this.activeCarId = 'corvette';
+      }
+    }
+
+    if (carId === 'rally-hatch' && !this.rallyWrap) {
+      try {
+        const gltf = await loader.loadAsync('./models/rally-hatch-cc0.glb');
+        const rw = new THREE.Group();
+        rw.rotation.y = Math.PI; // front wheels sit at +Z in source -> align front to -Z!
+        rw.position.y = 0.01;
+        gltf.scene.traverse((obj) => {
+          if (obj instanceof THREE.Mesh) {
+            if (obj.name.includes('wheel_')) {
+              obj.visible = false; // reuse wheel.glb tire rubber + selected rim + detailed caliper!
+              return;
+            }
+            obj.receiveShadow = true;
+            obj.castShadow = false;
+            const orig = (Array.isArray(obj.material) ? obj.material[0] : obj.material) as THREE.MeshStandardMaterial;
+            if (obj.name.includes('window')) {
+              obj.material = new THREE.MeshPhysicalMaterial({
+                color: 0x0b121b, roughness: 0.08, metalness: 0.06, transparent: true, opacity: 0.56,
+                clearcoat: 0.65, clearcoatRoughness: 0.06, envMapIntensity: 0.60, side: THREE.DoubleSide,
+              });
+            } else {
+              const p = new THREE.MeshPhysicalMaterial({
+                map: orig.map ?? null,
+                normalMap: orig.normalMap ?? null,
+                roughnessMap: orig.roughnessMap ?? null,
+                metalnessMap: orig.metalnessMap ?? null,
+                color: new THREE.Color(this.currentTuning.carColor).lerp(new THREE.Color(0xffffff), 0.35),
+                metalness: 0.48,
+                roughness: 0.28,
+                clearcoat: 0.95,
+                clearcoatRoughness: 0.08,
+                clearcoatNormalMap: this.beadNormalTex,
+                clearcoatNormalScale: new THREE.Vector2(0.08, 0.08),
+                envMapIntensity: 0.58,
+                envMap: this.dynamicCubeTex,
+              });
+              this.attachCarSnowShader(p, 0.90);
+              this.rallyPaintMat = p;
+              obj.material = p;
+            }
+          }
+        });
+        rw.add(gltf.scene);
+        this.rallyWrap = rw;
+        this.bodyGroup.add(rw);
+      } catch (e) {
+        console.warn('[+4°] Could not load rally-hatch-cc0.glb, staying on Corvette:', e);
+        this.activeCarId = 'corvette';
+      }
+    }
+    if (seq !== this.carSwapSeq) return;
+    if (this.corvetteWrap) this.corvetteWrap.visible = this.activeCarId === 'corvette';
+    if (this.audiWrap) this.audiWrap.visible = this.activeCarId === 'audi-a3-rally';
+    if (this.camaroWrap) this.camaroWrap.visible = this.activeCarId === 'camaro-z28';
+    if (this.rallyWrap) this.rallyWrap.visible = this.activeCarId === 'rally-hatch';
+    await this.rebuildWheelRigsForCar(this.activeCarId);
+    if (seq !== this.carSwapSeq) return;
+    this.applyTuning(this.currentTuning);
+  }
+
+  public async setRimStyle(style: RimStyleId): Promise<void> {
+    if (style === this.activeRimStyle && this.wheelRigs.length > 0) return;
+    this.activeRimStyle = style;
+    const seq = ++this.rimSwapSeq;
+    if (!this.sharedRimMat || !this.sharedLugMat || !this.sharedCapAccentMat) return;
+    if (style !== 'grab3d-double5') releaseGrab3dRimCache();
+    for (const rig of this.wheelRigs) {
+      const nextRim = await buildRimAssemblyAsync(
+        style,
+        rig.beadR,
+        rig.targetW,
+        this.sharedRimMat,
+        this.sharedLugMat,
+        this.sharedCapAccentMat
+      );
+      if (seq !== this.rimSwapSeq) {
+        nextRim.traverse((o) => { if (o instanceof THREE.Mesh) o.geometry?.dispose(); });
+        return;
+      }
+      if (rig.isLeft) nextRim.rotation.y = Math.PI;
+      if (rig.rimGroup) {
+        rig.spinPivot.remove(rig.rimGroup);
+        rig.rimGroup.traverse((o) => {
+          if (o instanceof THREE.Mesh && o.geometry) o.geometry.dispose();
+        });
+      }
+      rig.rimGroup = nextRim;
+      rig.spinPivot.add(nextRim);
+    }
   }
 
   public applyTuning(tuning: TuningConfig): void {
@@ -1495,6 +1723,25 @@ export class SportsCarModel {
       this.bodyPaintMat.iridescenceIOR = fp.iridescenceIOR;
       this.bodyPaintMat.envMapIntensity = fp.envMapIntensity;
       this.bodyPaintMat.needsUpdate = true;
+    }
+    if (this.caliperMat && tuning.caliperColor) {
+      this.caliperMat.color.set(tuning.caliperColor);
+    }
+    if (this.rallyPaintMat) {
+      this.rallyPaintMat.color.set(tuning.carColor).lerp(new THREE.Color(0xffffff), 0.32);
+    }
+    // Keep Audi Pegasus livery graphics clean when default red is active; gently tint when customized
+    const isDefaultColor = tuning.carColor.toLowerCase() === DEFAULT_TUNING.carColor.toLowerCase();
+    for (const am of this.audiPaintMats) {
+      if (isDefaultColor) am.color.setHex(0xffffff);
+      else am.color.set(tuning.carColor).lerp(new THREE.Color(0xffffff), 0.48);
+    }
+    for (const cm of this.camaroPaintMats) {
+      if (!cm.map || !isDefaultColor) {
+        cm.color.set(tuning.carColor).lerp(new THREE.Color(0xffffff), cm.map ? 0.32 : 0.0);
+      } else {
+        cm.color.setHex(0xffffff);
+      }
     }
     const rfp = finishToParams(tuning.rimFinish, true);
     for (const rm of this.rimMaterials) {
@@ -1516,7 +1763,10 @@ export class SportsCarModel {
       const scale = mode === 'rain' ? 0.115 : mode === 'foggy' ? 0.028 : 0.0;
       this.bodyPaintMat.clearcoatNormalScale.set(scale, scale);
     }
-    this.carSnowUniform.value = mode === 'snow' ? 1.0 : 0.0;
+    const extraScale = mode === 'rain' ? 0.095 : mode === 'foggy' ? 0.024 : 0.0;
+    for (const m of this.audiPaintMats) m.clearcoatNormalScale.set(extraScale, extraScale);
+    for (const m of this.camaroPaintMats) m.clearcoatNormalScale.set(extraScale, extraScale);
+    if (this.rallyPaintMat) this.rallyPaintMat.clearcoatNormalScale.set(extraScale, extraScale);
     if (this.bodyPrecipIM) {
       this.bodyPrecipIM.visible = mode === 'rain' || mode === 'snow';
       const pMat = this.bodyPrecipIM.material as THREE.MeshBasicMaterial;
@@ -1526,9 +1776,22 @@ export class SportsCarModel {
   }
 
   public setDynamicEnvMap(cubeTex: THREE.CubeTexture): void {
+    this.dynamicCubeTex = cubeTex;
     if (this.bodyPaintMat) {
       this.bodyPaintMat.envMap = cubeTex;
       this.bodyPaintMat.needsUpdate = true;
+    }
+    if (this.rallyPaintMat) {
+      this.rallyPaintMat.envMap = cubeTex;
+      this.rallyPaintMat.needsUpdate = true;
+    }
+    if (this.caliperMat) {
+      this.caliperMat.envMap = cubeTex;
+      this.caliperMat.needsUpdate = true;
+    }
+    for (const em of this.extraEnvMats) {
+      em.envMap = cubeTex;
+      em.needsUpdate = true;
     }
     for (const rm of this.rimMaterials) {
       rm.envMap = cubeTex;
@@ -1590,12 +1853,24 @@ export class SportsCarModel {
     this.headlightRig.position.set(state.x, state.y, state.z);
     this.headlightRig.rotation.set(0, state.heading, 0);
 
-    // Clearcoat rain beads stream visibly backward across hood/roof scaled by car velocity!
-    if (this.currentWeather === 'rain') {
+    // Progressive car-local snow accumulation (~14-20s buildup in snow) & visible melt (~9-15s out of snow)!
+    if (this.currentWeather === 'snow') {
+      const speedBlow = Math.min(0.022, state.speedMs * 0.00055);
+      this.snowAccum = Math.min(1.0, this.snowAccum + dt * (0.072 - speedBlow));
+    } else if (this.snowAccum > 0) {
+      const meltRate = this.currentWeather === 'rain' ? 0.115 + state.speedMs * 0.002 : 0.068;
+      this.snowAccum = Math.max(0.0, this.snowAccum - dt * meltRate);
+    }
+    this.carSnowUniform.value = this.snowAccum;
+
+    // Clearcoat rain beads stream visibly backward across hood/roof scaled by car velocity + melting snow sheen!
+    if (this.currentWeather === 'rain' || this.snowAccum > 0.02) {
       this.beadTime += dt * (0.055 + state.speedKmh * 0.014);
       this.beadNormalTex.offset.set(0, -this.beadTime * 0.11);
       if (this.bodyPaintMat) {
-        const sBoost = 0.095 + Math.min(0.045, state.speedKmh * 0.0003);
+        const sBoost = this.currentWeather === 'rain'
+          ? 0.095 + Math.min(0.045, state.speedKmh * 0.0003)
+          : 0.035 * Math.min(1, this.snowAccum * 2.0);
         this.bodyPaintMat.clearcoatNormalScale.set(sBoost, sBoost * 1.15);
       }
     }
@@ -1630,6 +1905,8 @@ export class SportsCarModel {
 
     this.bodyGroup.position.y = (state.heaveOffset ?? 0) + vibY;
     this.bodyGroup.rotation.set(state.pitch, 0, state.roll);
+    this.bodyGroup.updateMatrixWorld(true);
+    this.carInvMatUniform.value.copy(this.bodyGroup.matrixWorld).invert();
     this.headlightBody.position.y = (state.heaveOffset ?? 0) + vibY;
     this.headlightBody.rotation.set(state.pitch, 0, state.roll);
 
@@ -1747,5 +2024,6 @@ export class SportsCarModel {
     sweep(this.root);
     sweep(this.headlightRig);
     for (const t of disposedTex) t.dispose();
+    releaseGrab3dRimCache();
   }
 }

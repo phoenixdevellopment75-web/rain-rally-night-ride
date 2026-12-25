@@ -17,13 +17,9 @@ export default defineConfig({
           groups: [
             { name: 'three-core', test: /node_modules[\\/]three[\\/](build|src)[\\/]/ },
             { name: 'three-addons', test: /node_modules[\\/]three[\\/]examples[\\/]/ },
-            { name: 'rapier-wasm', test: /node_modules[\\/]@dimforge[\\/]rapier3d-compat[\\/]/ },
           ],
         },
       },
     },
-  },
-  optimizeDeps: {
-    exclude: ['@dimforge/rapier3d-compat'],
   },
 });

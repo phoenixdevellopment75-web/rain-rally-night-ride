@@ -55,6 +55,7 @@ export function loadSettings(): StoredSettings {
     return {
       playerName: typeof parsed.playerName === 'string' && parsed.playerName.trim() ? parsed.playerName.trim().slice(0, 24) : DEFAULT_SETTINGS.playerName,
       countryCode: typeof parsed.countryCode === 'string' ? normalizeCountry(parsed.countryCode) : DEFAULT_SETTINGS.countryCode,
+      selectedCar: (parsed.selectedCar === 'audi-a3-rally' || parsed.selectedCar === 'camaro-z28' || parsed.selectedCar === 'rally-hatch') ? parsed.selectedCar : 'corvette',
       inputMode: parsed.inputMode ?? DEFAULT_SETTINGS.inputMode,
       drivetrain: parsed.drivetrain ?? DEFAULT_SETTINGS.drivetrain,
       weather: parsed.weather ?? DEFAULT_SETTINGS.weather,

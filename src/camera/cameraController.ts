@@ -218,10 +218,11 @@ export class CameraController {
       return;
     }
 
-    // Closer, sportier Assetto Corsa / Forza-style chase cam with car-relative damped offset (zero rubberband!)
-    const targetDist = 4.25 + speedT * 0.55;
-    const baseHeight = 1.66 + speedT * 0.08;
-    const targetSway = -state.steerAngle * 0.38;
+    // Closer, sportier Assetto Corsa / Forza-style chase cam with weighty force-reactive offset (zero rubberband!)
+    const accelPull = Math.max(-0.22, Math.min(0.28, state.longG * 0.24));
+    const targetDist = 4.25 + speedT * 0.52 + accelPull;
+    const baseHeight = 1.66 + speedT * 0.08 - Math.max(-0.08, Math.min(0.08, state.longG * 0.06));
+    const targetSway = -state.steerAngle * 0.38 - state.latG * 0.14;
     const damp = 1 - Math.exp(-9 * dt);
     this.chaseDistSmooth += (targetDist - this.chaseDistSmooth) * damp;
     this.chaseSwaySmooth += (targetSway - this.chaseSwaySmooth) * damp;
@@ -241,6 +242,6 @@ export class CameraController {
       state.y + 0.72 + (state.heaveOffset ?? 0) * 0.35,
       state.z + fwdZ * 6.8
     );
-    this.camera.rotateZ(-state.steerAngle * 0.055 * speedT);
+    this.camera.rotateZ(-state.steerAngle * 0.05 * speedT);
   }
 }

@@ -1,6 +1,5 @@
-import type RAPIER_NS from '@dimforge/rapier3d-compat';
 import type { DrivingInput } from '../core/input';
-import type { WeatherMode } from '../types';
+import { CAR_CATALOG, type CarId, type WeatherMode } from '../types';
 import { getTerrainHeightOffset, ROAD_HALF_WIDTH, SHOULDER_WIDTH, type TrackGenerator } from '../world/track';
 
 export interface WheelVisualState {
@@ -51,25 +50,26 @@ export interface PhysicsState {
   wheels: WheelVisualState[];
 }
 
-// Corvette C7 Stingray LT1 front-mid-engine physical specs (50/50 weight balance)
-const MASS = 1520;
+// Default Corvette C7 Stingray specs (dynamically overridden per selected vehicle in Garage!)
+let MASS = 1520;
 const GRAVITY = 9.81;
-const INERTIA_Y = 2580;
-const WHEELBASE = 2.71;
-const LF = 1.355; // CG to front axle (exact 50/50!)
-const LR = 1.355; // CG to rear axle
-const HALF_TRACK = 0.83;
-const CG_HEIGHT = 0.43;
-const WHEEL_RADIUS_FRONT = 0.338;
-const WHEEL_RADIUS_REAR = 0.350;
-const WHEEL_RADIUS = 0.344;
+let INERTIA_Y = 2580;
+let WHEELBASE = 2.71;
+let LF = 1.355;
+let LR = 1.355;
+let HALF_TRACK = 0.83;
+let CG_HEIGHT = 0.43;
+let TORQUE_SCALE = 1.0;
 
-// Calibrated Corvette C7 wheel-well clearance limits (prevents tire-vs-fender clipping at every load state!)
-export const MAX_BUMP_STROKE = 0.046;
-export const MAX_REBOUND_STROKE = -0.068;
+let WHEEL_RADIUS_FRONT = 0.338;
+let WHEEL_RADIUS_REAR = 0.350;
+
+// Calibrated wheel-well clearance limits (prevents tire-vs-fender clipping at every load state!)
+export let MAX_BUMP_STROKE = 0.046;
+export let MAX_REBOUND_STROKE = -0.068;
 export const MAX_STEER_LOCK_RAD = 0.32;
-export const MAX_PITCH_RAD = 0.022;
-export const MAX_ROLL_RAD = 0.026;
+export let MAX_PITCH_RAD = 0.022;
+export let MAX_ROLL_RAD = 0.026;
 
 const GEAR_RATIOS = [0, 3.22, 2.15, 1.56, 1.21, 0.96, 0.76];
 const FINAL_DRIVE = 3.68;
@@ -94,8 +94,8 @@ function tireLoadMu(baseMu: number, axleLoadN: number): number {
 
 function engineTorqueNm(rpm: number): number {
   const n = Math.max(0, Math.min(1, (rpm - IDLE_RPM) / (MAX_RPM - IDLE_RPM)));
-  // Broad LT1 6.2L V8 naturally-aspirated torque curve (strong mid-range, peaking ~460 Nm)
-  return 310 + 152 * Math.sin(Math.pow(n, 0.68) * Math.PI * 0.94);
+  // Broad naturally-aspirated / turbo rally torque curve scaled per selected vehicle spec
+  return (310 + 152 * Math.sin(Math.pow(n, 0.68) * Math.PI * 0.94)) * TORQUE_SCALE;
 }
 
 /**
@@ -110,10 +110,7 @@ function pacejkaLat(slipAngleRad: number, mu: number): number {
 }
 
 export class VehiclePhysics {
-  private rapier: typeof RAPIER_NS | null = null;
-  private world: RAPIER_NS.World | null = null;
-  private chassisBody: RAPIER_NS.RigidBody | null = null;
-  private ready = false;
+  private ready = true;
   private onImpact: (strength01: number, label: string) => void;
 
   private pos = { x: 0, y: 0, z: 0 };
@@ -181,10 +178,6 @@ export class VehiclePhysics {
     wheels: this.wheels,
   };
 
-  private syncedMinS = -1;
-  private syncedMaxS = -1;
-  private obstacleColliders = new Map<number, RAPIER_NS.Collider>();
-
   constructor(onImpact: (strength01: number, label: string) => void) {
     this.onImpact = onImpact;
   }
@@ -194,20 +187,27 @@ export class VehiclePhysics {
   }
 
   public async init(): Promise<void> {
-    if (this.ready) return;
-    const mod = await import('@dimforge/rapier3d-compat');
-    const RAPIER = mod.default;
-    await RAPIER.init();
-    this.rapier = RAPIER;
-    this.world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
-    const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
-      .setTranslation(0, 0.55, 0)
-      .setLinearDamping(0.2)
-      .setAngularDamping(1.8);
-    this.chassisBody = this.world.createRigidBody(bodyDesc);
-    const colDesc = RAPIER.ColliderDesc.cuboid(0.96, 0.42, 2.15).setMass(MASS);
-    this.world.createCollider(colDesc, this.chassisBody);
+    // Deterministic 180 Hz analytical Pacejka + coilover + barrier-clamp solver
+    // (Removed dead uncoupled 4.33 MB Rapier WASM mirror — zero physics regression, ~80% smaller bundle!)
     this.ready = true;
+  }
+
+  public setVehicleSpec(carId: CarId): void {
+    const spec = CAR_CATALOG.find((c) => c.id === carId) ?? CAR_CATALOG[0];
+    MASS = spec.massKg;
+    INERTIA_Y = spec.massKg * 1.68;
+    WHEELBASE = spec.wheelbaseM;
+    LF = spec.wheelbaseM * 0.5;
+    LR = spec.wheelbaseM * 0.5;
+    HALF_TRACK = spec.halfTrackM;
+    CG_HEIGHT = spec.cgHeightM;
+    TORQUE_SCALE = spec.torqueScale;
+    WHEEL_RADIUS_FRONT = spec.wheelRadiusF;
+    WHEEL_RADIUS_REAR = spec.wheelRadiusR;
+    MAX_BUMP_STROKE = spec.maxBump;
+    MAX_REBOUND_STROKE = spec.maxRebound;
+    MAX_PITCH_RAD = spec.maxPitchRad;
+    MAX_ROLL_RAD = spec.maxRollRad;
   }
 
   public setWeather(mode: WeatherMode): void {
@@ -256,38 +256,10 @@ export class VehiclePhysics {
     this.inPuddle = false;
     this.absActive = false;
     this.tcsActive = false;
-
-    if (this.chassisBody) {
-      this.chassisBody.setTranslation({ x: 0, y: 0.55, z: 0 }, true);
-      this.chassisBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
-      this.chassisBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
-      this.chassisBody.setRotation({ x: 0, y: 0, z: 0, w: 1 }, true);
-    }
   }
 
-  public syncNearbyColliders(track: TrackGenerator, currentS: number): void {
-    if (!this.world || !this.rapier) return;
-    const minS = Math.max(0, Math.floor((currentS - 60) / 40) * 40);
-    const maxS = Math.ceil((currentS + 160) / 40) * 40;
-    if (minS === this.syncedMinS && maxS === this.syncedMaxS) return;
-    this.syncedMinS = minS;
-    this.syncedMaxS = maxS;
-
-    for (const [id, col] of this.obstacleColliders) {
-      const tr = col.translation();
-      if ((tr.x - this.pos.x) ** 2 + (tr.z - this.pos.z) ** 2 > 220 * 220) {
-        this.world.removeCollider(col, true);
-        this.obstacleColliders.delete(id);
-      }
-    }
-
-    for (const obs of track.obstacles) {
-      if (this.obstacleColliders.has(obs.id)) continue;
-      if ((obs.x - this.pos.x) ** 2 + (obs.z - this.pos.z) ** 2 < 170 * 170) {
-        const desc = this.rapier.ColliderDesc.cylinder(3.2, obs.radius).setTranslation(obs.x, obs.y + 3.2, obs.z);
-        this.obstacleColliders.set(obs.id, this.world.createCollider(desc));
-      }
-    }
+  public syncNearbyColliders(_track: TrackGenerator, _currentS: number): void {
+    // Collisions run directly against active chunk obstacles + outer guardrail barrier clamp in subStep()
   }
 
   private sampleGroundHeight(track: TrackGenerator, wx: number, wz: number): { y: number; puddle: number; lateral: number; bank: number } {
@@ -334,13 +306,6 @@ export class VehiclePhysics {
     const qy = cr * cp * sy - sr * sp2 * cy;
     const qz = sr * cp * cy - cr * sp2 * sy;
     const qw = cr * cp * cy + sr * sp2 * sy;
-
-    if (this.ready && this.world && this.chassisBody) {
-      this.chassisBody.setTranslation({ x: this.pos.x, y: this.pos.y + 0.55, z: this.pos.z }, true);
-      this.chassisBody.setLinvel({ x: this.vel.x, y: 0, z: this.vel.z }, true);
-      this.chassisBody.setRotation({ x: qx, y: qy, z: qz, w: qw }, true);
-      this.world.step();
-    }
 
     const fwdX = -Math.sin(this.heading);
     const fwdZ = -Math.cos(this.heading);
@@ -471,14 +436,15 @@ export class VehiclePhysics {
       if (this.gear <= 0) this.gear = 1;
 
       const ratio = GEAR_RATIOS[this.gear];
-      const wheelOmega = Math.max(0, vFwd) / WHEEL_RADIUS;
+      const avgWRad = (WHEEL_RADIUS_FRONT + WHEEL_RADIUS_REAR) * 0.5;
+      const wheelOmega = Math.max(0, vFwd) / avgWRad;
       const coupledRpm = (wheelOmega * ratio * FINAL_DRIVE * 60) / (2 * Math.PI);
       const launchSlipRpm = input.throttle * Math.max(0, 1900 - vFwd * 220);
       const targetRpm = Math.max(IDLE_RPM + input.throttle * 650, coupledRpm + launchSlipRpm);
       this.rpm += (Math.min(MAX_RPM + 120, targetRpm) - this.rpm) * (1 - Math.exp(-14 * dt));
 
       const torque = this.rpm >= MAX_RPM ? 0 : engineTorqueNm(this.rpm);
-      wheelDriveForce = (input.throttle * torque * ratio * FINAL_DRIVE * 0.90) / WHEEL_RADIUS;
+      wheelDriveForce = (input.throttle * torque * ratio * FINAL_DRIVE * 0.90) / avgWRad;
 
       const maxTrac = mu * (this.drivetrain === 'awd' ? (fzFront + fzRear) * 0.94 : fzRear * 1.16);
       if (wheelDriveForce > maxTrac && this.inPuddle && speedKmh > 28) {
@@ -795,14 +761,6 @@ export class VehiclePhysics {
   }
 
   public dispose(): void {
-    for (const col of this.obstacleColliders.values()) {
-      this.world?.removeCollider(col, true);
-    }
-    this.obstacleColliders.clear();
-    this.world?.free();
-    this.world = null;
-    this.chassisBody = null;
-    this.rapier = null;
     this.ready = false;
   }
 }

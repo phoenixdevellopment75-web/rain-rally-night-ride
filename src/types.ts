@@ -12,11 +12,131 @@ export type BlinkerMode = 'off' | 'left' | 'right' | 'hazard';
 export type WeatherMode = 'rain' | 'foggy' | 'snow' | 'clear';
 export type PaintFinish = 'metallic' | 'gloss' | 'matte' | 'satin' | 'pearl' | 'chrome';
 
+export type CarId = 'corvette' | 'audi-a3-rally' | 'camaro-z28' | 'rally-hatch';
+export type RimStyleId = 'forged-split5' | 'grab3d-double5' | 'rally-aero' | 'mesh-classic' | 'muscle-6spoke';
+
+export interface CarCatalogEntry {
+  id: CarId;
+  name: string;
+  subtitle: string;
+  sourceLabel: string;
+  drivetrainDefault: DrivetrainMode;
+  available: boolean;
+  massKg: number;
+  torqueScale: number;
+  wheelbaseM: number;
+  halfTrackM: number;
+  cgHeightM: number;
+  wheelRadiusF: number;
+  wheelRadiusR: number;
+  maxBump: number;
+  maxRebound: number;
+  maxPitchRad: number;
+  maxRollRad: number;
+}
+
+export const CAR_CATALOG: CarCatalogEntry[] = [
+  {
+    id: 'corvette',
+    name: 'Corvette C7 Stingray',
+    subtitle: '6.2L V8 · Rear-Mid Sports Coupe (Default)',
+    sourceLabel: 'Repository hero model (corvette.glb)',
+    drivetrainDefault: 'rwd',
+    available: true,
+    massKg: 1520,
+    torqueScale: 1.0,
+    wheelbaseM: 2.71,
+    halfTrackM: 0.83,
+    cgHeightM: 0.43,
+    wheelRadiusF: 0.338,
+    wheelRadiusR: 0.350,
+    maxBump: 0.046,
+    maxRebound: -0.068,
+    maxPitchRad: 0.022,
+    maxRollRad: 0.026,
+  },
+  {
+    id: 'audi-a3-rally',
+    name: '2025 Audi A3 Sportback Pegasus 3 Rally',
+    subtitle: 'Turbo AWD · Tarmac Rally Spec',
+    sourceLabel: 'Ddiaz Design · CC BY-NC-SA 4.0 (audi-a3-rally.glb)',
+    drivetrainDefault: 'awd',
+    available: true,
+    massKg: 1385,
+    torqueScale: 0.96,
+    wheelbaseM: 2.65,
+    halfTrackM: 0.85,
+    cgHeightM: 0.49,
+    wheelRadiusF: 0.319,
+    wheelRadiusR: 0.319,
+    maxBump: 0.056,
+    maxRebound: -0.072,
+    maxPitchRad: 0.026,
+    maxRollRad: 0.030,
+  },
+  {
+    id: 'camaro-z28',
+    name: '1970 Chevrolet Camaro Z28',
+    subtitle: '5.7L V8 · Classic RWD Muscle Coupe',
+    sourceLabel: 'OUTPISTON · CC BY-NC-SA 4.0 (camaro-z28-70.glb)',
+    drivetrainDefault: 'rwd',
+    available: true,
+    massKg: 1625,
+    torqueScale: 0.98,
+    wheelbaseM: 2.74,
+    halfTrackM: 0.77,
+    cgHeightM: 0.48,
+    wheelRadiusF: 0.332,
+    wheelRadiusR: 0.332,
+    maxBump: 0.052,
+    maxRebound: -0.070,
+    maxPitchRad: 0.028,
+    maxRollRad: 0.034,
+  },
+  {
+    id: 'rally-hatch',
+    name: 'Rally Hatch (CC0 Bonus)',
+    subtitle: 'Turbo AWD · Lightweight Tarmac Spec',
+    sourceLabel: 'Grab3D CC0 (rally-hatch-cc0.glb)',
+    drivetrainDefault: 'awd',
+    available: true,
+    massKg: 1310,
+    torqueScale: 0.90,
+    wheelbaseM: 2.52,
+    halfTrackM: 0.78,
+    cgHeightM: 0.50,
+    wheelRadiusF: 0.332,
+    wheelRadiusR: 0.332,
+    maxBump: 0.056,
+    maxRebound: -0.075,
+    maxPitchRad: 0.028,
+    maxRollRad: 0.032,
+  },
+];
+
+export const UNAVAILABLE_REQUESTED_CARS: Array<{
+  name: string;
+  author: string;
+  license: string;
+  note: string;
+  url: string;
+}> = [];
+
+export const RIM_STYLES: Array<{ id: RimStyleId; name: string; source: string }> = [
+  { id: 'forged-split5', name: 'Forged Split-5 Y', source: 'Procedural (default)' },
+  { id: 'grab3d-double5', name: 'Double-5 Touring', source: 'Grab3D CC0 (lazy GLB)' },
+  { id: 'rally-aero', name: 'Rally Turbofan Aero', source: 'Procedural center-lock' },
+  { id: 'mesh-classic', name: 'Cross-Mesh 16-Y', source: 'Procedural motorsport' },
+  { id: 'muscle-6spoke', name: 'Deep-Dish 6-Spoke', source: 'Procedural concave' },
+];
+
 export interface TuningConfig {
   carColor: string;
   carFinish: PaintFinish;
   rimColor: string;
   rimFinish: PaintFinish;
+  rimStyle: RimStyleId;
+  caliperColor: string;
 }
 
 export interface SeatConfig {
@@ -58,6 +178,7 @@ export interface AudioSettings {
 export interface StoredSettings {
   playerName: string;
   countryCode: string;
+  selectedCar: CarId;
   inputMode: InputMode;
   drivetrain: DrivetrainMode;
   weather: WeatherMode;
@@ -145,6 +266,7 @@ export interface TelemetrySnapshot {
   absActive: boolean;
   tcsActive: boolean;
   surfaceWetness: number;
+  snowAccum: number;
   weather: WeatherMode;
   sprintRibbon: Array<{ x: number; y: number; curvature: number; tx: number; ty: number }>;
   progressHeading: number;
@@ -183,11 +305,14 @@ export const DEFAULT_TUNING: TuningConfig = {
   carFinish: 'metallic',
   rimColor: '#b8bfc8',
   rimFinish: 'metallic',
+  rimStyle: 'forged-split5',
+  caliperColor: '#9c171b',
 };
 
 export const DEFAULT_SETTINGS: StoredSettings = {
   playerName: 'Driver',
   countryCode: 'XX',
+  selectedCar: 'corvette',
   inputMode: 'auto',
   drivetrain: 'rwd',
   weather: 'rain',

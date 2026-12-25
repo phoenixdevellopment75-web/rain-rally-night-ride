@@ -332,13 +332,19 @@ export class HudOverlay {
     this.gearEl.textContent = t.gear === -1 ? 'R' : t.gear === 0 ? 'N' : String(t.gear);
     this.speedEl.textContent = String(Math.round(t.speedKmh));
 
-    // Contextual bottom-right readout
+    // Contextual bottom-right readout (including live progressive snow accumulation/melt readout!)
+    const snowPct = Math.round((t.snowAccum ?? 0) * 100);
     if (t.hitObstacle) {
       this.rightEl.innerHTML = `<div class="hud-prompt alert"><strong>${t.hitLabel}</strong><br/>S · Reverse</div>`;
     } else if (t.isDrifting) {
       this.rightEl.innerHTML = `<div class="hud-drift">DRIFT ${Math.round(t.driftAngleDeg)}° · ${t.driftDistanceM.toFixed(1)} m</div>`;
     } else if (t.distanceM < 3 && t.speedKmh < 2) {
-      this.rightEl.innerHTML = `<div class="hud-prompt hud-spawn-pill"><strong>W</strong> Gas · <strong>E</strong> Wipers · <strong>G</strong> Weather · <strong>C</strong> Cam</div>`;
+      const snowNote = snowPct >= 2 ? ` · SNOW ${snowPct}%` : '';
+      this.rightEl.innerHTML = `<div class="hud-prompt hud-spawn-pill"><strong>W</strong> Gas · <strong>G</strong> Weather · <strong>C</strong> Cam${snowNote}</div>`;
+    } else if (snowPct >= 2 && t.weather === 'snow') {
+      this.rightEl.innerHTML = `<div class="hud-prompt">SNOW ACCUM ${snowPct}%</div>`;
+    } else if (snowPct >= 2) {
+      this.rightEl.innerHTML = `<div class="hud-prompt">MELTING ${snowPct}%</div>`;
     } else if (t.inPuddle && t.weather === 'rain') {
       this.rightEl.innerHTML = `<div class="hud-prompt">STANDING WATER</div>`;
     } else {

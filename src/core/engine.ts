@@ -237,6 +237,7 @@ export class GameEngine {
     this.uiRoot.appendChild(this.hud.el);
     this.uiRoot.appendChild(this.menus.el);
     this.physics.drivetrain = this.settings.drivetrain;
+    this.physics.setVehicleSpec(this.settings.selectedCar);
     this.input.setInputMode(this.settings.inputMode);
     this.hud.setVisible(false);
     this.hud.setShowTouch(this.settings.graphics.showTouchControls);
@@ -262,8 +263,9 @@ export class GameEngine {
 
     const diag = await this.carModel.load((p) => {
       this.menus.setLoadingProgress(0.45 + p * 0.50);
-    });
-    console.info('[+4°] Loaded Corvette Stingray:', diag);
+    }, this.settings.selectedCar);
+    console.info('[+4°] Loaded vehicle:', diag);
+    this.physics.setVehicleSpec(this.settings.selectedCar);
 
     this.carModel.setLights(this.lightsOn, this.highBeams);
     this.env.setHeadlightLevel(this.lightsOn, this.highBeams);
@@ -309,6 +311,7 @@ export class GameEngine {
       this.startingMode = false;
     }
 
+    this.physics.setVehicleSpec(this.settings.selectedCar);
     this.mode = mode;
     this.elapsedRunMs = 0;
     this.isNewRecord = false;
@@ -372,6 +375,7 @@ export class GameEngine {
     this.menus.openModal('none');
     this.menus.setShowMainMenu(true);
     this.physics.drivetrain = this.settings.drivetrain;
+    this.physics.setVehicleSpec(this.settings.selectedCar);
     this.input.setInputMode(this.settings.inputMode);
     this.hud.setVisible(false);
     this.input.setGameplayKeysEnabled(false);
@@ -495,6 +499,13 @@ export class GameEngine {
   private applySettings(s: StoredSettings): void {
     this.settings = s;
     saveSettings(s);
+    if (s.selectedCar !== this.carModel.getActiveCarId()) {
+      this.physics.setVehicleSpec(s.selectedCar);
+      void this.carModel.setCar(s.selectedCar);
+    }
+    if (s.tuning.rimStyle !== this.carModel.getActiveRimStyle()) {
+      void this.carModel.setRimStyle(s.tuning.rimStyle);
+    }
     upsertPlayer({
       name: s.playerName,
       country: s.countryCode,
@@ -523,6 +534,7 @@ export class GameEngine {
     if (this.phase === 'playing') {
       this.hud.setVisible(s.graphics.showHud);
     }
+    // Only apply settings change on Garage switch when car changed
     this.menus.updateSettingsRef(s);
   }
 
@@ -840,6 +852,7 @@ export class GameEngine {
         absActive: st.absActive,
         tcsActive: st.tcsActive,
         surfaceWetness: st.surfaceWetness,
+        snowAccum: this.carModel.getSnowAccum(),
         weather: this.settings.weather,
         sprintRibbon: this.track.getSprintRibbon(st.currentS, st.x, st.z, st.heading),
         progressHeading: st.heading,

@@ -82,17 +82,17 @@ const AssettoLinearPostShader = {
       col.g = texture2D(tDiffuse, dUv).g;
       col.b = texture2D(tDiffuse, clamp(dUv - caOff, 0.001, 0.999)).b;
 
-      // Subtle optical Depth of Field (DoF): softens ONLY far distant fog/treeline (>68m) — road, car & gauges razor-sharp!
+      // Subtle optical Depth of Field (DoF): softens ONLY far horizon (>115m) so road, car & trees stay razor-sharp!
       float cdCenter = linearDepth(dUv);
-      float farDof = smoothstep(68.0, 195.0, cdCenter);
+      float farDof = smoothstep(115.0, 260.0, cdCenter);
       if (farDof > 0.02) {
-        vec2 dofPx = (1.6 * farDof) / max(vec2(1.0), uResolution);
+        vec2 dofPx = (1.15 * farDof) / max(vec2(1.0), uResolution);
         vec3 dofAcc = col * 0.44;
         dofAcc += texture2D(tDiffuse, clamp(dUv + vec2(dofPx.x, 0.0), 0.001, 0.999)).rgb * 0.14;
         dofAcc += texture2D(tDiffuse, clamp(dUv - vec2(dofPx.x, 0.0), 0.001, 0.999)).rgb * 0.14;
         dofAcc += texture2D(tDiffuse, clamp(dUv + vec2(0.0, dofPx.y), 0.001, 0.999)).rgb * 0.14;
         dofAcc += texture2D(tDiffuse, clamp(dUv - vec2(0.0, dofPx.y), 0.001, 0.999)).rgb * 0.14;
-        col = mix(col, dofAcc, farDof * 0.65);
+        col = mix(col, dofAcc, farDof * 0.42);
       }
 
       // Photographic 12-tap interleaved-gradient-dithered centered shutter motion blur:
@@ -286,7 +286,7 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     shadowMapSize: 2048,
     shadowsEnabled: true,
     bloomEnabled: true,
-    bloomStrength: 0.13,
+    bloomStrength: 0.12,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
@@ -301,7 +301,7 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     shadowMapSize: 2048,
     shadowsEnabled: true,
     bloomEnabled: true,
-    bloomStrength: 0.16,
+    bloomStrength: 0.12,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
@@ -556,7 +556,7 @@ export class GameRenderer {
       new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
       this.settings.bloomEnabled ? this.profile.bloomStrength : 0,
       0.24,
-      1.92
+      2.08
     );
     bloomPass.enabled = this.settings.bloomEnabled;
     composer.addPass(bloomPass);
@@ -633,16 +633,16 @@ export class GameRenderer {
         this.filmPass.uniforms.uGrainStrength.value = 0.010;
       }
     } else {
-      // Cool subdued slate-midnight forest atmosphere — distant pines fade naturally into mist without black void!
-      this.scene.background = new THREE.Color(0x09121e);
-      fog.color.setHex(0x09121e);
+      // Richer cool-indigo midnight forest atmosphere — layered pines read crisply 120m+ ahead without black void!
+      this.scene.background = new THREE.Color(0x0d1828);
+      fog.color.setHex(0x0d1828);
       const distScale = 320 / Math.max(150, Math.min(800, this.settings.renderDistance));
-      fog.density = 0.0088 * distScale;
-      this.renderer.toneMappingExposure = 1.07;
+      fog.density = 0.0072 * distScale;
+      this.renderer.toneMappingExposure = 1.16;
       if (this.filmPass) {
-        this.filmPass.uniforms.uContrast.value = 1.05;
-        this.filmPass.uniforms.uSaturation.value = 0.96;
-        this.filmPass.uniforms.uGrainStrength.value = 0.009;
+        this.filmPass.uniforms.uContrast.value = 1.07;
+        this.filmPass.uniforms.uSaturation.value = 1.00;
+        this.filmPass.uniforms.uGrainStrength.value = 0.007;
       }
     }
   }
