@@ -120,8 +120,19 @@ export class RainForestEnvironment {
   private coneGeo!: THREE.ConeGeometry;
   private lampLensGeo!: THREE.BoxGeometry;
   private postGeo!: THREE.BoxGeometry;
+  private signPostGeo!: THREE.BoxGeometry;
+  private catsEyeGeo!: THREE.BoxGeometry;
+  private wBeamUnitGeo!: THREE.BufferGeometry;
   private reflectorGeo!: THREE.PlaneGeometry;
   private chevronGeo!: THREE.PlaneGeometry;
+
+  // Optimized Poly Haven CC0 roadside props (gracefully falls back to procedural rockGeo on offline / Low preset!)
+  private phRockVariants: Array<{ geo: THREE.BufferGeometry; mat: THREE.MeshStandardMaterial; yMin: number }> = [];
+  private phStumpGeo: THREE.BufferGeometry | null = null;
+  private phStumpMat: THREE.MeshStandardMaterial | null = null;
+  private phStumpYMin = -0.19;
+  private useRichProps = true;
+  private reflTick = 0;
 
   private pooledLights: THREE.PointLight[] = [];
   private activeLamps: LampPostSpec[] = [];
@@ -695,6 +706,49 @@ export class RainForestEnvironment {
     } catch (e) {
       console.warn('[+4°] Could not load poles.glb:', e);
     }
+
+    // Optional optimized Poly Haven CC0 environmental props (instanced roadside; procedural fallback if unavailable)
+    const tunePropMat = (src: THREE.Material): THREE.MeshStandardMaterial => {
+      const m = (src as THREE.MeshStandardMaterial).clone();
+      m.roughness = Math.max(0.84, m.roughness ?? 0.90);
+      m.metalness = 0.0;
+      m.envMapIntensity = 0.10;
+      this.attachSnowShader(m, 0.36, 'vec3(0.42, 0.50, 0.62)', 0.0, false);
+      return m;
+    };
+    try {
+      const rockGltf = await loader.loadAsync('./models/rock_moss_set_01.glb');
+      const want = new Set(['rock_moss_set_01_rock03', 'rock_moss_set_01_rock06']);
+      rockGltf.scene.updateMatrixWorld(true);
+      rockGltf.scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && obj.geometry && (want.has(obj.name) || want.has(obj.parent?.name ?? ''))) {
+          const g = obj.geometry.clone();
+          g.applyMatrix4(obj.matrixWorld);
+          g.computeBoundingBox();
+          const yMin = g.boundingBox ? g.boundingBox.min.y : -0.4;
+          const m = tunePropMat(Array.isArray(obj.material) ? obj.material[0] : obj.material);
+          this.phRockVariants.push({ geo: g, mat: m, yMin });
+        }
+      });
+    } catch (e) {
+      console.warn('[+4°] Poly Haven rock_moss_set_01 unavailable, using procedural boulders:', e);
+    }
+    try {
+      const stumpGltf = await loader.loadAsync('./models/tree_stump_01.glb');
+      stumpGltf.scene.updateMatrixWorld(true);
+      stumpGltf.scene.traverse((obj) => {
+        if (!this.phStumpGeo && obj instanceof THREE.Mesh && obj.geometry) {
+          const g = obj.geometry.clone();
+          g.applyMatrix4(obj.matrixWorld);
+          g.computeBoundingBox();
+          this.phStumpYMin = g.boundingBox ? g.boundingBox.min.y : -0.19;
+          this.phStumpGeo = g;
+          this.phStumpMat = tunePropMat(Array.isArray(obj.material) ? obj.material[0] : obj.material);
+        }
+      });
+    } catch (e) {
+      console.warn('[+4°] Poly Haven tree_stump_01 unavailable:', e);
+    }
   }
 
   /**
@@ -757,23 +811,56 @@ export class RainForestEnvironment {
     return tex;
   }
 
-  private attachSnowShader(mat: THREE.MeshStandardMaterial, upBias: number, snowColorHex = 'vec3(0.42, 0.50, 0.62)', baseFrost = 0.0): void {
+  private attachSnowShader(
+    mat: THREE.MeshStandardMaterial,
+    upBias: number,
+    snowColorHex = 'vec3(0.42, 0.50, 0.62)',
+    baseFrost = 0.0,
+    enableLeafSss = false
+  ): void {
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uSnowAmount = this.worldUniforms.uSnowAmount;
-      shader.vertexShader = `varying vec3 vSnowNormalW;\nvarying float vSnowHeight;\n` + shader.vertexShader.replace(
-        '#include <worldpos_vertex>',
-        `#include <worldpos_vertex>\nvSnowNormalW = normalize(mat3(modelMatrix) * objectNormal);\nvSnowHeight = position.y;`
-      );
-      shader.fragmentShader = `uniform float uSnowAmount;\nvarying vec3 vSnowNormalW;\nvarying float vSnowHeight;\n` + shader.fragmentShader.replace(
-        '#include <color_fragment>',
-        `#include <color_fragment>
-         // Snow settles strictly on UP-FACING boughs (never abs() — prevents flat glowing lamp bounce on undersides!)
-         float upFace = max(0.0, vSnowNormalW.y);
-         float shadeH = 0.65 + 0.35 * smoothstep(0.0, 10.0, vSnowHeight);
-         float snowCover = max(${baseFrost.toFixed(2)} * shadeH, smoothstep(${upBias.toFixed(2)}, 0.92, upFace)) * uSnowAmount;
-         float underDark = mix(1.0, 0.62 + 0.38 * smoothstep(-0.3, 0.35, vSnowNormalW.y), uSnowAmount);
-         diffuseColor.rgb = mix(diffuseColor.rgb * underDark, ${snowColorHex} * shadeH, clamp(snowCover * 0.72, 0.0, 0.78));`
-      );
+      if (enableLeafSss) {
+        shader.uniforms.uLampCount = this.worldUniforms.uLampCount;
+        shader.uniforms.uLampPos = this.worldUniforms.uLampPos;
+        shader.uniforms.uLampCol = this.worldUniforms.uLampCol;
+        shader.uniforms.uCarPosW = this.worldUniforms.uCarPosW;
+        shader.uniforms.uCarFwdW = this.worldUniforms.uCarFwdW;
+        shader.uniforms.uHeadlightAmt = this.worldUniforms.uHeadlightAmt;
+      }
+      shader.vertexShader =
+        `varying vec3 vSnowNormalW;\nvarying float vSnowHeight;\n` +
+        (enableLeafSss
+          ? `uniform int uLampCount;\nuniform vec3 uLampPos[6];\nuniform vec3 uLampCol[6];\nuniform vec3 uCarPosW;\nuniform vec3 uCarFwdW;\nuniform float uHeadlightAmt;\nvarying vec3 vFoliageSss;\n`
+          : '') +
+        shader.vertexShader.replace(
+          '#include <worldpos_vertex>',
+          `#include <worldpos_vertex>\nvec4 fw4 = modelMatrix * vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\nfw4 = modelMatrix * instanceMatrix * vec4(transformed, 1.0);\nvSnowNormalW = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * objectNormal);\n#else\nvSnowNormalW = normalize(mat3(modelMatrix) * objectNormal);\n#endif\nvSnowHeight = position.y;\n` +
+            (enableLeafSss
+              ? `vec3 _fvd = normalize(cameraPosition - fw4.xyz);\nvec3 _sss = vec3(0.0);\nif (uLampCount > 0) {\n  vec3 _tl = uLampPos[0] - fw4.xyz;\n  float _d2 = dot(_tl, _tl) + 32.0;\n  float _bk = pow(clamp(dot(_fvd, -normalize(_tl)), 0.0, 1.0), 2.5);\n  _sss += uLampCol[0] * _bk * (28.0 / _d2) * 0.24;\n}\nif (uHeadlightAmt > 0.05) {\n  vec3 _tc = (uCarPosW + uCarFwdW * 1.6 + vec3(0.0, 0.7, 0.0)) - fw4.xyz;\n  float _cd = length(_tc);\n  if (_cd < 42.0) {\n    vec3 _cdir = _tc / max(0.1, _cd);\n    float _cone = smoothstep(0.55, 0.95, dot(-_cdir, uCarFwdW));\n    float _bh = pow(clamp(dot(_fvd, -_cdir), 0.0, 1.0), 2.2);\n    _sss += vec3(0.75, 0.88, 0.72) * _bh * _cone * (1.0 - _cd / 42.0) * 0.16 * uHeadlightAmt;\n  }\n}\nvFoliageSss = _sss * (1.0 - smoothstep(32.0, 92.0, length(cameraPosition - fw4.xyz)));\n`
+              : '')
+        );
+      let frag =
+        `uniform float uSnowAmount;\nvarying vec3 vSnowNormalW;\nvarying float vSnowHeight;\n` +
+        (enableLeafSss ? `varying vec3 vFoliageSss;\n` : '') +
+        shader.fragmentShader.replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+           // Snow settles strictly on UP-FACING boughs (never abs() — prevents flat glowing lamp bounce on undersides!)
+           float upFace = max(0.0, vSnowNormalW.y);
+           float shadeH = 0.65 + 0.35 * smoothstep(0.0, 10.0, vSnowHeight);
+           float snowCover = max(${baseFrost.toFixed(2)} * shadeH, smoothstep(${upBias.toFixed(2)}, 0.92, upFace)) * uSnowAmount;
+           float underDark = mix(1.0, 0.62 + 0.38 * smoothstep(-0.3, 0.35, vSnowNormalW.y), uSnowAmount);
+           diffuseColor.rgb = mix(diffuseColor.rgb * underDark, ${snowColorHex} * shadeH, clamp(snowCover * 0.72, 0.0, 0.78));`
+        );
+      if (enableLeafSss) {
+        // Ultra-cheap vertex-interpolated foliage-only backlit translucency (zero fragment loop!)
+        frag = frag.replace(
+          '#include <emissivemap_fragment>',
+          `#include <emissivemap_fragment>\ntotalEmissiveRadiance += vFoliageSss * diffuseColor.rgb * (1.0 - uSnowAmount * 0.55);`
+        );
+      }
+      shader.fragmentShader = frag;
     };
   }
 
@@ -812,11 +899,11 @@ export class RainForestEnvironment {
       map: asphalt.map,
       roughnessMap: asphalt.roughnessMap,
       normalMap: asphalt.normalMap,
-      normalScale: new THREE.Vector2(1.05, 1.05),
+      normalScale: new THREE.Vector2(1.24, 1.24),
       roughness: 1.0,
       metalness: 0.0,
       clearcoat: 0.0,
-      envMapIntensity: 0.14,
+      envMapIntensity: 0.12,
     });
 
     // Inject matte gravel asphalt + DISTINCT SHARP-EDGED MIRROR PUDDLES (zero blurry plane wobble!)
@@ -876,14 +963,14 @@ export class RainForestEnvironment {
           return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
         }
         float puddleFbm(vec2 p) { return vNoise(p) * 0.56 + vNoise(p * 2.15 + 11.3) * 0.30 + vNoise(p * 4.4 - 5.7) * 0.14; }
-        // Organic scattered shallow rainwater puddles with soft feathered edges (NOT hard blue stickers!)
+        // Organic scattered shallow rainwater puddles with selective edges (keeps damp macadam rough & readable!)
         float computePuddleMask(vec2 wp, float laneU, float attr, float wetActive) {
           if (wetActive < 0.05) return 0.0;
-          float roadStay = smoothstep(0.09, 0.23, min(laneU, 1.0 - laneU));
+          float roadStay = smoothstep(0.11, 0.25, min(laneU, 1.0 - laneU));
           float macro = puddleFbm(wp * vec2(0.28, 0.17));
           float detail = vNoise(wp * 0.82 + 4.1) * 0.16;
-          float field = macro + detail + attr * 0.11;
-          return smoothstep(0.62, 0.82, field) * roadStay * wetActive;
+          float field = macro + detail + attr * 0.09;
+          return smoothstep(0.66, 0.84, field) * roadStay * wetActive;
         }
         // Subtle crisp raindrop ripple rings strictly inside puddles
         float puddleRipple(vec2 wp, float t) {
@@ -969,14 +1056,14 @@ export class RainForestEnvironment {
           float horizSpread = exp(-dot(toL.xz, toL.xz) / 560.0);
           areaLight += uLampCol[i] * (atten * 0.068 + horizSpread * 0.014) * (diffuseColor.rgb * 1.35 + vec3(0.016));
 
-          // Restrained damp tire-track shimmer (only faint anisotropic stretch, never turns road into a mirror)
+          // Restrained damp tire-track shimmer (only faint anisotropic stretch, never washes out road grain!)
           vec3 hVec = normalize(normalize(toL) + viewDirW);
           float ndh = max(dot(nW, hVec), 0.0);
           float rutFocus = 1.0 - smoothstep(0.08, 0.44, abs(vMapUv.x - 0.5));
-          puddleSpec += uLampCol[i] * pow(ndh, 52.0) * (150.0 / (dot(toL, toL) + 110.0)) * wetActE * (0.20 + 0.55 * rutFocus) * 0.18;
+          puddleSpec += uLampCol[i] * pow(ndh, 64.0) * (135.0 / (dot(toL, toL) + 120.0)) * wetActE * (0.16 + 0.48 * rutFocus) * 0.11;
           // Clearer selective light reflection strictly inside shallow standing puddles
           if (pMaskE > 0.02) {
-            puddleSpec += uLampCol[i] * pow(ndh, 210.0) * (240.0 / (dot(toL, toL) + 65.0)) * pMaskE * 1.15;
+            puddleSpec += uLampCol[i] * pow(ndh, 230.0) * (220.0 / (dot(toL, toL) + 70.0)) * pMaskE * 0.92;
           }
         }
 
@@ -1083,7 +1170,7 @@ export class RainForestEnvironment {
       envMapIntensity: 0.02,
       side: THREE.DoubleSide,
     });
-    this.attachSnowShader(this.spruceMat, 0.56, 'vec3(0.28, 0.35, 0.46)', 0.0);
+    this.attachSnowShader(this.spruceMat, 0.56, 'vec3(0.28, 0.35, 0.46)', 0.0, true);
 
     // Remove bare low-poly inner cones that can poke through foliage in dark/compressed frames;
     // lush overlapping bough whorls already form a full organic silhouette!
@@ -1094,7 +1181,7 @@ export class RainForestEnvironment {
       envMapIntensity: 0.02,
       visible: false,
     });
-    this.attachSnowShader(this.spruceCoreMat, 0.62, 'vec3(0.20, 0.26, 0.35)', 0.0);
+    this.attachSnowShader(this.spruceCoreMat, 0.62, 'vec3(0.20, 0.26, 0.35)', 0.0, false);
 
     this.leafMat = new THREE.MeshStandardMaterial({
       map: createLeafClusterTexture(),
@@ -1105,7 +1192,7 @@ export class RainForestEnvironment {
       envMapIntensity: 0.02,
       side: THREE.DoubleSide,
     });
-    this.attachSnowShader(this.leafMat, 0.52, 'vec3(0.28, 0.35, 0.46)', 0.02);
+    this.attachSnowShader(this.leafMat, 0.52, 'vec3(0.28, 0.35, 0.46)', 0.02, true);
 
     this.grassMat = new THREE.MeshStandardMaterial({
       map: createGrassClumpTexture(),
@@ -1181,6 +1268,16 @@ export class RainForestEnvironment {
     this.lampLensGeo = new THREE.BoxGeometry(0.56, 0.06, 0.28);
     this.postGeo = new THREE.BoxGeometry(0.08, 0.92, 0.08);
     this.postGeo.translate(0, 0.46, 0);
+    this.signPostGeo = new THREE.BoxGeometry(0.06, 1.38, 0.06);
+    this.catsEyeGeo = new THREE.BoxGeometry(0.04, 0.075, 0.24);
+    const wb = new THREE.Shape();
+    wb.moveTo(0.0, -0.15); wb.lineTo(0.055, -0.11); wb.lineTo(0.015, -0.04);
+    wb.lineTo(0.06, 0.0); wb.lineTo(0.015, 0.04); wb.lineTo(0.055, 0.11); wb.lineTo(0.0, 0.15);
+    wb.lineTo(-0.025, 0.15); wb.lineTo(0.025, 0.105); wb.lineTo(-0.015, 0.04);
+    wb.lineTo(0.03, 0.0); wb.lineTo(-0.015, -0.04); wb.lineTo(0.025, -0.105); wb.lineTo(-0.025, -0.15);
+    wb.closePath();
+    this.wBeamUnitGeo = new THREE.ExtrudeGeometry(wb, { depth: 1.0, bevelEnabled: false });
+    this.wBeamUnitGeo.translate(0, 0, -0.5);
     this.reflectorGeo = new THREE.PlaneGeometry(0.06, 0.16);
     this.chevronGeo = new THREE.PlaneGeometry(0.68, 0.68);
   }
@@ -1517,38 +1614,38 @@ export class RainForestEnvironment {
       this.skyUniforms.uStarStrength.value = 0.0;
       this.skyUniforms.uMoonStrength.value = 0.26;
       this.hemiLight.color.setHex(0x46668d);
-      this.hemiLight.groundColor.setHex(0x0c1118);
-      this.hemiLight.intensity = 0.50;
-      this.moonLight.color.setHex(0xb0ccf0);
-      this.moonLight.intensity = 0.84;
+      this.hemiLight.groundColor.setHex(0x0b1016);
+      this.hemiLight.intensity = 0.34;
+      this.moonLight.color.setHex(0xb4d0f2);
+      this.moonLight.intensity = 1.18;
     } else if (mode === 'foggy') {
       this.worldUniforms.uReflectionStrength.value = 0.16;
       this.worldUniforms.uSnowAmount.value = 0.0;
-      this.warmConeMat.uniforms.uOpacity.value = 0.135;
-      this.coolConeMat.uniforms.uOpacity.value = 0.110;
+      this.warmConeMat.uniforms.uOpacity.value = 0.125;
+      this.coolConeMat.uniforms.uOpacity.value = 0.100;
       this.skyUniforms.uHorizonCol.value.setHex(0x283546);
       this.skyUniforms.uZenithCol.value.setHex(0x16202c);
       this.skyUniforms.uStarStrength.value = 0.0;
       this.skyUniforms.uMoonStrength.value = 0.10;
       this.hemiLight.color.setHex(0x56708c);
       this.hemiLight.groundColor.setHex(0x141a1e);
-      this.hemiLight.intensity = 0.56;
+      this.hemiLight.intensity = 0.44;
       this.moonLight.color.setHex(0xaec2d8);
-      this.moonLight.intensity = 0.56;
+      this.moonLight.intensity = 0.78;
     } else if (mode === 'snow') {
       this.worldUniforms.uReflectionStrength.value = 0.0;
       this.worldUniforms.uSnowAmount.value = 0.84;
-      this.warmConeMat.uniforms.uOpacity.value = 0.088;
-      this.coolConeMat.uniforms.uOpacity.value = 0.072;
+      this.warmConeMat.uniforms.uOpacity.value = 0.082;
+      this.coolConeMat.uniforms.uOpacity.value = 0.068;
       this.skyUniforms.uHorizonCol.value.setHex(0x202d40);
       this.skyUniforms.uZenithCol.value.setHex(0x0e1726);
       this.skyUniforms.uStarStrength.value = 0.0;
       this.skyUniforms.uMoonStrength.value = 0.42;
       this.hemiLight.color.setHex(0x587396);
       this.hemiLight.groundColor.setHex(0x161d28);
-      this.hemiLight.intensity = 0.48;
+      this.hemiLight.intensity = 0.36;
       this.moonLight.color.setHex(0xb4cce8);
-      this.moonLight.intensity = 0.72;
+      this.moonLight.intensity = 0.96;
     } else {
       // clear blue-hour starry rally night!
       this.worldUniforms.uReflectionStrength.value = 0.0;
@@ -1561,9 +1658,9 @@ export class RainForestEnvironment {
       this.skyUniforms.uMoonStrength.value = 0.96;
       this.hemiLight.color.setHex(0x46668f);
       this.hemiLight.groundColor.setHex(0x0c1112);
-      this.hemiLight.intensity = 0.44;
+      this.hemiLight.intensity = 0.32;
       this.moonLight.color.setHex(0xbcd4f0);
-      this.moonLight.intensity = 1.08;
+      this.moonLight.intensity = 1.28;
     }
   }
 
@@ -1583,9 +1680,22 @@ export class RainForestEnvironment {
     }
     this.shadowsEnabled = shadowsEnabled;
     this.shadowMode = shadowMode;
+    this.useRichProps = treeDensity > 0.60;
     this.renderDistance = Math.max(150, Math.min(800, renderDistance));
     this.moonLight.castShadow = shadowsEnabled;
     this.lampShadowLight.castShadow = shadowsEnabled && shadowMode === 'dynamic';
+    const nextMoonSz = treeDensity >= 0.90 ? 2048 : 1024;
+    const nextLampSz = treeDensity >= 0.90 ? 1024 : 512;
+    if (this.moonLight.shadow.mapSize.x !== nextMoonSz) {
+      this.moonLight.shadow.mapSize.set(nextMoonSz, nextMoonSz);
+      this.moonLight.shadow.map?.dispose();
+      this.moonLight.shadow.map = null;
+    }
+    if (this.lampShadowLight.shadow.mapSize.x !== nextLampSz) {
+      this.lampShadowLight.shadow.mapSize.set(nextLampSz, nextLampSz);
+      this.lampShadowLight.shadow.map?.dispose();
+      this.lampShadowLight.shadow.map = null;
+    }
     this.activeRainCount = Math.max(400, Math.min(this.maxRainCount, Math.round(rainCount)));
     this.activeSprayMax = rainCount <= 1200 ? 16 : rainCount <= 2400 ? 32 : 48;
     if (this.rainMesh?.geometry) {
@@ -1637,6 +1747,9 @@ export class RainForestEnvironment {
     hideObj?: THREE.Object3D
   ): void {
     if (this.reflectionScale < 0.02 || this.worldUniforms.uReflectionStrength.value < 0.04) return;
+    // Scale planar reflection update cadence: 720p (<=0.36x) updates every 3rd frame; 1080p updates every 2nd frame
+    const reflStride = this.reflectionScale <= 0.36 ? 3 : 2;
+    if (++this.reflTick % reflStride !== 0) return;
     this.reflectionCamera.fov = mainCam.fov;
     this.reflectionCamera.aspect = mainCam.aspect;
     this.reflectionCamera.near = mainCam.near;
@@ -1790,9 +1903,9 @@ export class RainForestEnvironment {
       const alders = trees.filter((t) => t.variant === 2);
       const birches = trees.filter((t) => t.variant === 3);
 
-      const spruceTints = [0x6f997a, 0x5c8478, 0x7fa078, 0x567b68, 0x678a7c];
-      const leafTints = [0x769970, 0x8a9b68, 0x638866, 0x8e835c];
-      const barkTints = [0x9e8c7d, 0x8c7b6e, 0xa8988a, 0x80746b];
+      const spruceTints = [0x4f755a, 0x426658, 0x5c7c57, 0x3f604e, 0x4a6b5f];
+      const leafTints = [0x506e4d, 0x5f7247, 0x436146, 0x695e42];
+      const barkTints = [0x928070, 0x7e6d61, 0x99897b, 0x73665e];
 
       const addSpruce = (list: typeof trees) => {
         if (list.length === 0) return;
@@ -1904,27 +2017,79 @@ export class RainForestEnvironment {
     group.add(gim);
 
     const rockCount = 6;
-    const rockTints = [0x828992, 0x6e7378, 0x7d7870, 0x697470];
-    const rim = new THREE.InstancedMesh(this.rockGeo, this.rockMat, rockCount);
-    for (let r = 0; r < rockCount; r++) {
-      const s = s0 + ((r + 0.5) / rockCount) * CHUNK_LEN;
-      const sp = track.sampleAtS(s);
-      const side: -1 | 1 = r % 2 === 0 ? -1 : 1;
-      const dist = ROAD_HALF_WIDTH + 2.8 + ((r * 2.7) % 4.0);
-      const gy = sp.y + getTerrainHeightOffset(s, dist, side, sp.curvature);
-      this.tmpDummy.position.set(sp.x + sp.rx * side * dist, gy - 0.02, sp.z + sp.rz * side * dist);
-      this.tmpDummy.rotation.set(r * 0.7, r * 1.9, r * 0.4);
-      this.tmpDummy.scale.set(1.2 + (r % 3) * 0.4, 0.55 + (r % 2) * 0.25, 1.0 + (r % 2) * 0.5);
-      this.tmpDummy.updateMatrix();
-      rim.setMatrixAt(r, this.tmpDummy.matrix);
-      this.tmpColor.setHex(rockTints[r % rockTints.length]);
-      rim.setColorAt(r, this.tmpColor);
+    if (this.useRichProps && this.phRockVariants.length > 0) {
+      // Real optimized Poly Haven CC0 mossy photogrammetry boulders (instanced per variant; receiveShadow only for fast shadow pass!)
+      const activeRocks = this.treeDensity >= 0.90 ? 6 : 4;
+      this.phRockVariants.forEach((rv, vi) => {
+        const subsetCount = Math.ceil((activeRocks - vi) / this.phRockVariants.length);
+        if (subsetCount <= 0) return;
+        const rim = new THREE.InstancedMesh(rv.geo, rv.mat, subsetCount);
+        rim.receiveShadow = true;
+        rim.castShadow = false;
+        let k = 0;
+        for (let r = vi; r < activeRocks; r += this.phRockVariants.length) {
+          const s = s0 + ((r + 0.5) / activeRocks) * CHUNK_LEN;
+          const sp = track.sampleAtS(s);
+          const side: -1 | 1 = r % 2 === 0 ? -1 : 1;
+          const dist = ROAD_HALF_WIDTH + 3.0 + ((r * 2.7) % 4.4);
+          const gy = sp.y + getTerrainHeightOffset(s, dist, side, sp.curvature);
+          const sc = 0.42 + (r % 3) * 0.14;
+          this.tmpDummy.position.set(sp.x + sp.rx * side * dist, gy - rv.yMin * sc * 0.65 - 0.06, sp.z + sp.rz * side * dist);
+          this.tmpDummy.rotation.set(0, r * 1.9 + index * 0.7, 0);
+          this.tmpDummy.scale.set(sc * 1.08, sc * 0.88, sc);
+          this.tmpDummy.updateMatrix();
+          rim.setMatrixAt(k++, this.tmpDummy.matrix);
+        }
+        rim.instanceMatrix.needsUpdate = true;
+        group.add(rim);
+      });
+    } else {
+      const rockTints = [0x6e757d, 0x5c6266, 0x69645e, 0x58625e];
+      const rim = new THREE.InstancedMesh(this.rockGeo, this.rockMat, rockCount);
+      for (let r = 0; r < rockCount; r++) {
+        const s = s0 + ((r + 0.5) / rockCount) * CHUNK_LEN;
+        const sp = track.sampleAtS(s);
+        const side: -1 | 1 = r % 2 === 0 ? -1 : 1;
+        const dist = ROAD_HALF_WIDTH + 2.8 + ((r * 2.7) % 4.0);
+        const gy = sp.y + getTerrainHeightOffset(s, dist, side, sp.curvature);
+        this.tmpDummy.position.set(sp.x + sp.rx * side * dist, gy - 0.02, sp.z + sp.rz * side * dist);
+        this.tmpDummy.rotation.set(r * 0.7, r * 1.9, r * 0.4);
+        this.tmpDummy.scale.set(1.2 + (r % 3) * 0.4, 0.55 + (r % 2) * 0.25, 1.0 + (r % 2) * 0.5);
+        this.tmpDummy.updateMatrix();
+        rim.setMatrixAt(r, this.tmpDummy.matrix);
+        this.tmpColor.setHex(rockTints[r % rockTints.length]);
+        rim.setColorAt(r, this.tmpColor);
+      }
+      rim.instanceMatrix.needsUpdate = true;
+      if (rim.instanceColor) rim.instanceColor.needsUpdate = true;
+      group.add(rim);
     }
-    rim.instanceMatrix.needsUpdate = true;
-    if (rim.instanceColor) rim.instanceColor.needsUpdate = true;
-    group.add(rim);
 
-    // 4. Globally-aligned curve delineator posts, W-beam guardrails & properly-aimed chevrons!
+    // Sparse Poly Haven CC0 weathered tree stumps framing forest edges on Medium/High/Ultra presets
+    if (this.useRichProps && this.phStumpGeo && this.phStumpMat && (Math.abs(index) % 2 === 0)) {
+      const stumpCount = 2;
+      const stim = new THREE.InstancedMesh(this.phStumpGeo, this.phStumpMat, stumpCount);
+      stim.castShadow = false;
+      stim.receiveShadow = true;
+      for (let st = 0; st < stumpCount; st++) {
+        const s = s0 + (st === 0 ? 0.28 : 0.74) * CHUNK_LEN;
+        const sp = track.sampleAtS(s);
+        const side: -1 | 1 = (index + st) % 2 === 0 ? -1 : 1;
+        const dist = ROAD_HALF_WIDTH + 4.4 + (st * 2.1);
+        const gy = sp.y + getTerrainHeightOffset(s, dist, side, sp.curvature);
+        const sc = 0.72 + ((Math.abs(index) + st) % 3) * 0.14;
+        this.tmpDummy.position.set(sp.x + sp.rx * side * dist, gy - this.phStumpYMin * sc * 0.4 - 0.04, sp.z + sp.rz * side * dist);
+        this.tmpDummy.rotation.set(0, index * 1.4 + st * 2.1, 0);
+        this.tmpDummy.scale.setScalar(sc);
+        this.tmpDummy.updateMatrix();
+        stim.setMatrixAt(st, this.tmpDummy.matrix);
+      }
+      stim.instanceMatrix.needsUpdate = true;
+      group.add(stim);
+    }
+
+    // 4. Globally-aligned curve delineator posts, shared-geo W-beam guardrails, instanced tabs & chevrons!
+    const catsEyeMatrices: THREE.Matrix4[] = [];
     const firstGuardS = Math.ceil(s0 / 14) * 14;
     for (let s = firstGuardS; s < s1; s += 14) {
       const sp = track.sampleAtS(s);
@@ -1944,7 +2109,7 @@ export class RainForestEnvironment {
         sign.rotation.y = sp.heading + (outSide > 0 ? -0.14 : 0.14);
         sign.scale.x = outSide > 0 ? -1 : 1;
         sign.castShadow = this.shadowsEnabled;
-        const sPost = new THREE.Mesh(new THREE.BoxGeometry(0.06, 1.38, 0.06), this.guardrailPostMat);
+        const sPost = new THREE.Mesh(this.signPostGeo, this.guardrailPostMat);
         sPost.position.set(sign.position.x, gy + 0.65, sign.position.z);
         sPost.castShadow = this.shadowsEnabled;
         group.add(sign, sPost);
@@ -1957,18 +2122,11 @@ export class RainForestEnvironment {
           const p2x = sp2.x + sp2.rx * outSide * guardDist, p2z = sp2.z + sp2.rz * outSide * guardDist;
           const gy2 = sp2.y + getTerrainHeightOffset(s + 14, guardDist, outSide, sp2.curvature);
           const spanLen = Math.hypot(p2x - px, p2z - pz);
-          // Corrugated galvanized steel W-beam highway barrier cross-section casting real shadows!
-          const wb = new THREE.Shape();
-          wb.moveTo(0.0, -0.15); wb.lineTo(0.055, -0.11); wb.lineTo(0.015, -0.04);
-          wb.lineTo(0.06, 0.0); wb.lineTo(0.015, 0.04); wb.lineTo(0.055, 0.11); wb.lineTo(0.0, 0.15);
-          wb.lineTo(-0.025, 0.15); wb.lineTo(0.025, 0.105); wb.lineTo(-0.015, 0.04);
-          wb.lineTo(0.03, 0.0); wb.lineTo(-0.015, -0.04); wb.lineTo(0.025, -0.105); wb.lineTo(-0.025, -0.15);
-          wb.closePath();
-          const bGeo = new THREE.ExtrudeGeometry(wb, { depth: spanLen, bevelEnabled: false });
-          bGeo.translate(0, 0, -spanLen * 0.5);
-          const beam = new THREE.Mesh(bGeo, this.guardrailWoodMat);
+          // Reuse shared unit W-beam ExtrudeGeometry scaled along Z (zero per-chunk geometry allocation!)
+          const beam = new THREE.Mesh(this.wBeamUnitGeo, this.guardrailWoodMat);
           beam.position.set((px + p2x) * 0.5, (gy + gy2) * 0.5 + 0.58, (pz + p2z) * 0.5);
           beam.lookAt(p2x, gy2 + 0.58, p2z);
+          beam.scale.set(1, 1, spanLen);
           beam.castShadow = this.shadowsEnabled;
           beam.receiveShadow = true;
           group.add(beam);
@@ -1987,18 +2145,25 @@ export class RainForestEnvironment {
             });
           }
 
-          // Glowing amber retroreflective cat's-eye marker tabs spaced along the W-beam valley!
+          // Collect glowing amber retroreflective cat's-eye marker tabs for single instanced draw call!
           for (const f of [0.22, 0.50, 0.78]) {
             const rx = px + (p2x - px) * f;
             const rz = pz + (p2z - pz) * f;
             const ry = gy + (gy2 - gy) * f + 0.59;
-            const tab = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.075, 0.24), this.markerReflectorMat);
-            tab.position.set(rx - sp.rx * outSide * 0.035, ry, rz - sp.rz * outSide * 0.035);
-            tab.rotation.y = sp.heading;
-            group.add(tab);
+            this.tmpDummy.position.set(rx - sp.rx * outSide * 0.035, ry, rz - sp.rz * outSide * 0.035);
+            this.tmpDummy.rotation.set(0, sp.heading, 0);
+            this.tmpDummy.scale.setScalar(1);
+            this.tmpDummy.updateMatrix();
+            catsEyeMatrices.push(this.tmpDummy.matrix.clone());
           }
         }
       }
+    }
+    if (catsEyeMatrices.length > 0) {
+      const ceIM = new THREE.InstancedMesh(this.catsEyeGeo, this.markerReflectorMat, catsEyeMatrices.length);
+      for (let i = 0; i < catsEyeMatrices.length; i++) ceIM.setMatrixAt(i, catsEyeMatrices[i]);
+      ceIM.instanceMatrix.needsUpdate = true;
+      group.add(ceIM);
     }
 
     // 5. Properly centered `poles.glb` streetlights with recessed luminaire diffuser + wide fog wash curtain (NO dot sprites!)
@@ -2084,8 +2249,11 @@ export class RainForestEnvironment {
       this.poleGeo, this.spruceTrunkGeo, this.spruceFoliageGeo, this.spruceCoreGeo,
       this.alderTrunkGeo, this.alderFoliageGeo, this.shrubGeo, this.grassClumpGeo,
       this.rockGeo, this.coneGeo, this.lampLensGeo,
-      this.postGeo, this.reflectorGeo, this.chevronGeo,
+      this.postGeo, this.signPostGeo, this.catsEyeGeo, this.wBeamUnitGeo,
+      this.reflectorGeo, this.chevronGeo,
+      ...this.phRockVariants.map((rv) => rv.geo),
     ]);
+    if (this.phStumpGeo) shared.add(this.phStumpGeo);
     chunk.group.traverse((obj) => {
       if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Line) {
         if (!shared.has(obj.geometry)) obj.geometry.dispose();
@@ -2232,7 +2400,7 @@ export class RainForestEnvironment {
         this.lampShadowLight.color.setHex(bestShadowLamp.warm ? 0xffa638 : 0xd8ebff);
         const dH = Math.hypot(dx, dz);
         const fade = Math.max(0.25, 1 - dH / 34);
-        this.lampShadowLight.intensity = 1.95 * (0.38 + 0.62 * fade);
+        this.lampShadowLight.intensity = 2.45 * (0.38 + 0.62 * fade);
       } else {
         this.lampShadowLight.intensity = 0.45;
       }

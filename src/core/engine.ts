@@ -581,9 +581,12 @@ export class GameEngine {
       this.lastRenderStamp = now;
     }
 
-    const rawDt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameTime) / 1000));
+    const wallDeltaMs = Math.max(1, now - this.lastFrameTime);
+    const rawDt = Math.min(0.05, Math.max(0.001, wallDeltaMs / 1000));
     this.lastFrameTime = now;
-    this.fpsSmooth = this.fpsSmooth * 0.92 + (1 / rawDt) * 0.08;
+    // Measure unclamped real FPS / frame time so presets below 20 FPS are reported accurately!
+    const instFps = 1000 / Math.min(2000, wallDeltaMs);
+    this.fpsSmooth = this.fpsSmooth * 0.90 + instFps * 0.10;
     this.totalTimeSec += rawDt;
 
     const inputState = this.input.sample();

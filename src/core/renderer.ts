@@ -271,7 +271,7 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     shadowMapSize: 1024,
     shadowsEnabled: true,
     bloomEnabled: true,
-    bloomStrength: 0.13,
+    bloomStrength: 0.10,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
@@ -283,10 +283,10 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     maxDpr: 1.25,
   },
   high: {
-    shadowMapSize: 1024,
+    shadowMapSize: 2048,
     shadowsEnabled: true,
     bloomEnabled: true,
-    bloomStrength: 0.17,
+    bloomStrength: 0.13,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
@@ -301,7 +301,7 @@ export const QUALITY_PROFILES: Record<QualityPreset, PresetProfile> = {
     shadowMapSize: 2048,
     shadowsEnabled: true,
     bloomEnabled: true,
-    bloomStrength: 0.20,
+    bloomStrength: 0.16,
     aoEnabled: true,
     smaaEnabled: true,
     motionBlurEnabled: true,
@@ -494,8 +494,10 @@ export class GameRenderer {
    * so passing streetlights, glowing taillights & wet sky reflect LIVE across car paint & chrome trims.
    */
   public updateEnvironmentProbe(x: number, y: number, z: number, hideA?: THREE.Object3D, hideB?: THREE.Object3D): void {
-    if (++this.probeTick % 2 !== 0) return;
-    if (this.profile.roadReflectionScale <= 0) return;
+    // Scale CubeCamera probe cadence per preset: Off on Low, every 6th frame on 720p, every 3rd frame on 1080p/Ultra
+    if (this.profile.roadReflectionScale <= 0 || this.settings.roadReflectionScale <= 0) return;
+    const stride = this.settings.preset === 'medium' ? 6 : 3;
+    if (++this.probeTick % stride !== 0) return;
     const prevTarget = this.renderer.getRenderTarget();
     const prevA = hideA ? hideA.visible : false;
     const prevB = hideB ? hideB.visible : false;
@@ -540,8 +542,8 @@ export class GameRenderer {
     const bloomPass = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
       this.settings.bloomEnabled ? this.profile.bloomStrength : 0,
-      0.30,
-      1.78
+      0.24,
+      1.92
     );
     bloomPass.enabled = this.settings.bloomEnabled;
     composer.addPass(bloomPass);
@@ -627,7 +629,7 @@ export class GameRenderer {
       if (this.filmPass) {
         this.filmPass.uniforms.uContrast.value = 1.05;
         this.filmPass.uniforms.uSaturation.value = 0.96;
-        this.filmPass.uniforms.uGrainStrength.value = 0.012;
+        this.filmPass.uniforms.uGrainStrength.value = 0.009;
       }
     }
   }
@@ -698,8 +700,8 @@ export class GameRenderer {
     if (this.gradePass) {
       const spdT = Math.max(0, Math.min(1, (speedKmh - 22) / 168));
       const mbOn = this.profile.motionBlurEnabled && protectDepth > 0;
-      const targetBlur = mbOn ? spdT * spdT * 0.036 : 0;
-      const targetSteer = mbOn ? steerAngle * spdT * 0.011 : 0;
+      const targetBlur = mbOn ? spdT * spdT * 0.022 : 0;
+      const targetSteer = mbOn ? steerAngle * spdT * 0.008 : 0;
       this.blurSmooth += (targetBlur - this.blurSmooth) * 0.20;
       this.steerBlurSmooth += (targetSteer - this.steerBlurSmooth) * 0.22;
       this.gradePass.uniforms.uBlurStrength.value = this.blurSmooth;
@@ -707,14 +709,17 @@ export class GameRenderer {
       this.gradePass.uniforms.uPrevViewProj.value.copy(this.prevViewProj);
       this.gradePass.uniforms.uInvViewProj.value.copy(this.invViewProj);
       this.gradePass.uniforms.uProtectDepth.value = protectDepth;
-      this.gradePass.uniforms.uMotionBlurAmt.value = mbOn ? spdT * 0.78 : 0;
-      // Subtle optical radial chromatic aberration always present (delicate realistic lens character)
-      this.gradePass.uniforms.uChromaStrength.value = (this.settings.lensDistortionEnabled ? 0.00065 : 0.00048) + spdT * 0.00042;
+      this.gradePass.uniforms.uMotionBlurAmt.value = mbOn ? spdT * 0.56 : 0;
+      // Conservative delicate optical CA preserving sharp lane lines & wet aggregate
+      this.gradePass.uniforms.uChromaStrength.value = (this.settings.lensDistortionEnabled ? 0.00052 : 0.00028) + spdT * 0.00024;
     }
     if (this.filmPass) {
       this.filmPass.uniforms.uTime.value = this.elapsedSec;
     }
-    if (this.composer && this.settings.postFxEnabled) {
+    const hasActivePost =
+      this.settings.postFxEnabled &&
+      (this.profile.bloomEnabled || this.profile.aoEnabled || this.profile.smaaEnabled || this.profile.motionBlurEnabled || this.settings.lensDistortionEnabled);
+    if (this.composer && hasActivePost) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);

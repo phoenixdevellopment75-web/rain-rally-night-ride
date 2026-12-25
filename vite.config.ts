@@ -11,6 +11,17 @@ export default defineConfig({
     target: 'es2022',
     chunkSizeWarningLimit: 3500,
     assetsInlineLimit: 0,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'three-core', test: /node_modules[\\/]three[\\/](build|src)[\\/]/ },
+            { name: 'three-addons', test: /node_modules[\\/]three[\\/]examples[\\/]/ },
+            { name: 'rapier-wasm', test: /node_modules[\\/]@dimforge[\\/]rapier3d-compat[\\/]/ },
+          ],
+        },
+      },
+    },
   },
   optimizeDeps: {
     exclude: ['@dimforge/rapier3d-compat'],

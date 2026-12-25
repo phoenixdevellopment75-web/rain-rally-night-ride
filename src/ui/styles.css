@@ -141,6 +141,57 @@ button, input, select {
   transition: width 0.2s ease;
 }
 
+/* ===== Startup Error / Retry Overlay ===== */
+.init-error-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: radial-gradient(circle at 50% 42%, #0d1522 0%, #05070a 78%);
+  pointer-events: auto;
+}
+
+.init-error-card {
+  width: min(440px, 92vw);
+  padding: 26px 28px;
+  border-radius: 12px;
+  background: rgba(12, 16, 22, 0.94);
+  border: 1px solid rgba(230, 90, 56, 0.42);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.78);
+  text-align: center;
+}
+
+.init-error-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  color: var(--accent);
+  margin-bottom: 10px;
+}
+
+.init-error-title {
+  font-size: 22px;
+  font-weight: 500;
+  color: var(--text);
+  margin-bottom: 10px;
+}
+
+.init-error-detail {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-dim);
+  margin-bottom: 20px;
+}
+
+.init-error-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+}
+
 /* ===== Prerecorded Cinematic Menu Video ===== */
 .menu-bg-video {
   position: fixed;
